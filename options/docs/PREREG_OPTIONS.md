@@ -3,7 +3,7 @@
 > **INDICATIVE DATA LIMITATION (First-Page Disclosure):**
 > Any DEV or forward result produced from Alpaca Basic indicative quotes is directional evidence only and **can never exceed `PROVISIONAL`**. No hypothesis may reach `QUALIFIED` or enter any real-money discussion until it passes again on `VERIFIED` forward data (OPRA or cross-checked broker quotes) with verified transaction costs.
 
-**Status:** `FROZEN — PENDING USER SIGNATURE` (No P3 DEV backtest code may be written until signed below.)  
+**Status:** `FROZEN — SIGNED BY USER (2026-11-29)` (Registry SHA-256 hashes locked prior to P3.2 DEV backtest.)  
 **Mission:** Test whether any buyer-only options edge survives real spreads, commissions, and statutory charges in US and NSE lanes. Every hypothesis is allowed to fail; no hypothesis is to be tuned into profitability.
 
 ---
@@ -106,6 +106,6 @@
 ## 6. User Sign-Off (Required Before P3.2 Backtest Code)
 
 - **Reviewer / Owner:** Mr N
-- **Sign-off Status:** `PENDING USER SIGNATURE`
-- **Signed Date:** `TBD`
-- **Notes:** Confirm all frozen parameters and registry SHA-256 hashes above before proceeding to P3.2 (`options/research/backtest_us.py`).
+- **Sign-off Status:** `SIGNED / APPROVED`
+- **Signed Date:** `2026-11-29`
+- **Notes:** Approved before P3.2 (`options/research/backtest_us.py`). Frozen registry SHA-256 hashes above remain immutable.

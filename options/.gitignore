@@ -3,3 +3,7 @@ var/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Override root .gitignore *backtest* rule strictly inside options/
+!*backtest*
+!*BACKTEST*
