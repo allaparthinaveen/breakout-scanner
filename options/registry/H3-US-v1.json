@@ -1,0 +1,27 @@
+{
+  "experiment_id": "H3-US-v1",
+  "graduation_test": false,
+  "market": "US",
+  "parameters": {
+    "allow_0dte": false,
+    "allow_hold_through_earnings": false,
+    "liquidity_low_price_max_spread": 0.1,
+    "liquidity_low_price_threshold": 2.0,
+    "liquidity_max_spread_pct_of_mid": 0.06,
+    "max_account_risk_per_trade_pct": 0.01,
+    "max_total_open_premium_pct": 0.05,
+    "min_open_interest": 500,
+    "min_volume": 100,
+    "primary_fill_scenario": "FULL",
+    "signal_source_mode": "readonly_file_no_scanner_import",
+    "staleness_limit_sec": 60,
+    "structure": "long_call",
+    "target_delta": 0.7,
+    "target_dte_calendar_days": 45
+  },
+  "role": "shadow_vcp_arm_diagnostic",
+  "sha256": "e92dcacdb365fc15469f4abe1b89d11d8aae39729e72cddbb4d5dc55eeeb9608",
+  "status": "FROZEN_PENDING_SIGNATURE",
+  "strategy_id": "H3",
+  "strategy_version": "1.0"
+}

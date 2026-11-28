@@ -1,0 +1,22 @@
+{
+  "experiment_id": "H0-US-v1",
+  "graduation_test": false,
+  "market": "US",
+  "parameters": {
+    "fixed_sample_names": 40,
+    "liquidity_low_price_max_spread": 0.1,
+    "liquidity_low_price_threshold": 2.0,
+    "liquidity_max_spread_pct_of_mid": 0.06,
+    "max_round_trip_cost_pct": 0.06,
+    "min_open_interest": 500,
+    "min_passing_event_fraction": 0.8,
+    "min_volume": 100,
+    "samples_per_day": 5,
+    "staleness_limit_sec": 60
+  },
+  "role": "cost_gate",
+  "sha256": "871a56793ee757112006e0fa698a701375f9516c7822111c719eb0b67fee7128",
+  "status": "FROZEN_PENDING_SIGNATURE",
+  "strategy_id": "H0",
+  "strategy_version": "1.0"
+}

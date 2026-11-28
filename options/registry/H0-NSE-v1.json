@@ -1,0 +1,19 @@
+{
+  "experiment_id": "H0-NSE-v1",
+  "graduation_test": false,
+  "market": "NSE",
+  "parameters": {
+    "calibration_weeks_required": 4,
+    "liquidity_max_spread_pct_of_mid_draft": 0.06,
+    "max_round_trip_cost_pct": 0.06,
+    "min_passing_event_fraction": 0.8,
+    "monthly_series_only": true,
+    "require_verified_nse_cost_schedule": true,
+    "staleness_limit_sec": 60
+  },
+  "role": "cost_gate",
+  "sha256": "1da09f85c33f047128ad822c5e6537a64a827f21329ea06ff5c1df1eaa77505f",
+  "status": "FROZEN_PENDING_SIGNATURE",
+  "strategy_id": "H0",
+  "strategy_version": "1.0"
+}
