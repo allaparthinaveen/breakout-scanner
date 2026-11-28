@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "verification_note": "20 major US earnings events (10 AMC, 10 BMO) used to evaluate yfinance date and BMO/AMC session-timing fidelity. Cross-check dates against issuer IR/SEC 8-K filings before relying on them for strategy research.",
+  "events": [
+    {"ticker": "AAPL", "period": "Q1 FY25", "expected_date": "2025-01-30", "expected_timing": "AMC"},
+    {"ticker": "MSFT", "period": "Q2 FY25", "expected_date": "2025-01-29", "expected_timing": "AMC"},
+    {"ticker": "NVDA", "period": "Q4 FY25", "expected_date": "2025-02-26", "expected_timing": "AMC"},
+    {"ticker": "AMZN", "period": "Q4 2024", "expected_date": "2025-02-06", "expected_timing": "AMC"},
+    {"ticker": "GOOGL", "period": "Q4 2024", "expected_date": "2025-02-04", "expected_timing": "AMC"},
+    {"ticker": "META", "period": "Q4 2024", "expected_date": "2025-01-29", "expected_timing": "AMC"},
+    {"ticker": "TSLA", "period": "Q4 2024", "expected_date": "2025-01-29", "expected_timing": "AMC"},
+    {"ticker": "NFLX", "period": "Q4 2024", "expected_date": "2025-01-21", "expected_timing": "AMC"},
+    {"ticker": "AVGO", "period": "Q1 FY25", "expected_date": "2025-03-06", "expected_timing": "AMC"},
+    {"ticker": "ORCL", "period": "Q3 FY25", "expected_date": "2025-03-10", "expected_timing": "AMC"},
+    {"ticker": "JPM", "period": "Q4 2024", "expected_date": "2025-01-15", "expected_timing": "BMO"},
+    {"ticker": "BAC", "period": "Q4 2024", "expected_date": "2025-01-16", "expected_timing": "BMO"},
+    {"ticker": "UNH", "period": "Q4 2024", "expected_date": "2025-01-16", "expected_timing": "BMO"},
+    {"ticker": "JNJ", "period": "Q4 2024", "expected_date": "2025-01-22", "expected_timing": "BMO"},
+    {"ticker": "PG", "period": "Q2 FY25", "expected_date": "2025-01-22", "expected_timing": "BMO"},
+    {"ticker": "WMT", "period": "Q4 FY25", "expected_date": "2025-02-20", "expected_timing": "BMO"},
+    {"ticker": "HD", "period": "Q4 FY24", "expected_date": "2025-02-25", "expected_timing": "BMO"},
+    {"ticker": "CAT", "period": "Q4 2024", "expected_date": "2025-01-30", "expected_timing": "BMO"},
+    {"ticker": "XOM", "period": "Q4 2024", "expected_date": "2025-01-31", "expected_timing": "BMO"},
+    {"ticker": "CVX", "period": "Q4 2024", "expected_date": "2025-01-31", "expected_timing": "BMO"}
+  ]
+}

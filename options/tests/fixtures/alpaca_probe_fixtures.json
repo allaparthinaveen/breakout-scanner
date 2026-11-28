@@ -1,0 +1,100 @@
+{
+  "account_paper": {
+    "status": 200,
+    "body": {
+      "account_number": "PA3XYZ9999",
+      "status": "ACTIVE",
+      "options_approved_level": 2,
+      "options_trading_level": 2
+    }
+  },
+  "prod_snapshots_indicative": {
+    "status": 200,
+    "headers": {
+      "x-ratelimit-limit": "200",
+      "x-ratelimit-remaining": "195",
+      "x-ratelimit-reset": "1764380000"
+    },
+    "body": {
+      "snapshots": {
+        "AAPL260619C00200000": {
+          "latestQuote": {
+            "bp": 5.10,
+            "ap": 5.30,
+            "bs": 15,
+            "as": 20,
+            "t": "2026-05-05T19:54:50Z"
+          },
+          "impliedVolatility": 0.29,
+          "greeks": {
+            "delta": 0.51,
+            "gamma": 0.02,
+            "theta": -0.07,
+            "vega": 0.18
+          },
+          "openInterest": 4200
+        },
+        "AAPL260619P00200000": {
+          "latestQuote": {
+            "bp": 4.70,
+            "ap": 4.90,
+            "bs": null,
+            "as": 12,
+            "t": "2026-05-05T19:54:51Z"
+          },
+          "impliedVolatility": null,
+          "greeks": {},
+          "openInterest": null
+        }
+      }
+    }
+  },
+  "prod_snapshots_opra_forbidden": {
+    "status": 403,
+    "body": {
+      "message": "subscription does not permit querying opra feed"
+    }
+  },
+  "sandbox_snapshots_indicative": {
+    "status": 200,
+    "body": {
+      "snapshots": {
+        "FAKEPACA260619C00100000": {
+          "latestQuote": {
+            "bp": 1.00,
+            "ap": 1.10,
+            "bs": 10,
+            "as": 10,
+            "t": "2026-05-05T19:54:55Z"
+          },
+          "impliedVolatility": 0.50,
+          "greeks": {"delta": 0.5, "gamma": 0.01, "theta": -0.05, "vega": 0.1}
+        }
+      }
+    }
+  },
+  "latest_quotes_indicative": {
+    "status": 200,
+    "body": {
+      "quotes": {
+        "AAPL260619C00200000": {"bp": 5.10, "ap": 5.30},
+        "AAPL260619P00200000": {"bp": 4.70, "ap": 4.90}
+      }
+    }
+  },
+  "bars_2024": {
+    "status": 200,
+    "body": {
+      "bars": {
+        "AAPL240315C00180000": [
+          {"t": "2024-02-15T05:00:00Z", "o": 5.0, "h": 5.5, "l": 4.8, "c": 5.2, "v": 100}
+        ]
+      }
+    }
+  },
+  "broker_quotes_sample": [
+    {"symbol": "AAPL260619C00200000", "broker_bid": 5.15, "broker_ask": 5.25},
+    {"symbol": "AAPL260619P00200000", "broker_bid": 4.75, "broker_ask": 4.85},
+    {"symbol": "MISSING260619C00100000", "broker_bid": 2.00, "broker_ask": 2.10}
+  ]
+}
