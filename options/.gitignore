@@ -1,0 +1,5 @@
+# Isolated runtime data and local caches for options/
+var/
+__pycache__/
+*.py[cod]
+.pytest_cache/

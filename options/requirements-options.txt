@@ -1,0 +1,3 @@
+# Isolated dependencies for the options signal engine.
+# P0 uses Python standard library only (pytest for tests).
+pytest>=8.0.0
