@@ -1,0 +1,154 @@
+{
+  "us_straddle_valid": {
+    "spot_entry": 140.0,
+    "spot_exit": 152.0,
+    "entry_as_of": "2026-05-05T19:55:00+00:00",
+    "exit_as_of": "2026-05-06T13:45:00+00:00",
+    "legs": [
+      {
+        "contract": {
+          "symbol": "XYZ260515C00140000",
+          "underlying": "XYZ",
+          "market": "US",
+          "expiry": "2026-05-15",
+          "strike": 140.0,
+          "right": "C",
+          "multiplier": 100,
+          "is_monthly": true
+        },
+        "quantity": 1,
+        "entry": {
+          "bid": 4.20,
+          "ask": 4.40,
+          "bid_size": 25,
+          "ask_size": 30,
+          "iv": 0.55,
+          "greeks": {"delta": 0.52, "gamma": 0.03, "theta": -0.18, "vega": 0.14},
+          "open_interest": 1200,
+          "volume": 350,
+          "quote_ts": "2026-05-05T19:54:40+00:00",
+          "feed": "indicative"
+        },
+        "exit": {
+          "bid": 12.20,
+          "ask": 12.60,
+          "bid_size": 40,
+          "ask_size": 35,
+          "iv": 0.35,
+          "greeks": {"delta": 0.90, "gamma": 0.01, "theta": -0.05, "vega": 0.06},
+          "open_interest": 1250,
+          "volume": 500,
+          "quote_ts": "2026-05-06T13:44:50+00:00",
+          "feed": "indicative"
+        }
+      },
+      {
+        "contract": {
+          "symbol": "XYZ260515P00140000",
+          "underlying": "XYZ",
+          "market": "US",
+          "expiry": "2026-05-15",
+          "strike": 140.0,
+          "right": "P",
+          "multiplier": 100,
+          "is_monthly": true
+        },
+        "quantity": 1,
+        "entry": {
+          "bid": 4.00,
+          "ask": 4.20,
+          "bid_size": 20,
+          "ask_size": 20,
+          "iv": 0.54,
+          "greeks": {"delta": -0.48, "gamma": 0.03, "theta": -0.17, "vega": 0.14},
+          "open_interest": 950,
+          "volume": 280,
+          "quote_ts": "2026-05-05T19:54:45+00:00",
+          "feed": "indicative"
+        },
+        "exit": {
+          "bid": 0.35,
+          "ask": 0.45,
+          "bid_size": 60,
+          "ask_size": 50,
+          "iv": 0.34,
+          "greeks": {"delta": -0.10, "gamma": 0.01, "theta": -0.04, "vega": 0.05},
+          "open_interest": 980,
+          "volume": 410,
+          "quote_ts": "2026-05-06T13:44:52+00:00",
+          "feed": "indicative"
+        }
+      }
+    ]
+  },
+  "nse_straddle_valid": {
+    "spot_entry": 1500.0,
+    "spot_exit": 1610.0,
+    "entry_as_of": "2026-05-05T09:45:00+00:00",
+    "exit_as_of": "2026-05-06T04:00:00+00:00",
+    "legs": [
+      {
+        "contract": {
+          "symbol": "INFY26MAY1500CE",
+          "underlying": "INFY",
+          "market": "NSE",
+          "expiry": "2026-05-26",
+          "strike": 1500.0,
+          "right": "C",
+          "multiplier": 400,
+          "is_monthly": true
+        },
+        "quantity": 1,
+        "entry": {
+          "bid": 48.0,
+          "ask": 50.0,
+          "bid_size": 10,
+          "ask_size": 10,
+          "iv": 0.32,
+          "quote_ts": "2026-05-05T09:44:50+00:00",
+          "feed": "broker_verified"
+        },
+        "exit": {
+          "bid": 118.0,
+          "ask": 122.0,
+          "bid_size": 15,
+          "ask_size": 15,
+          "iv": 0.22,
+          "quote_ts": "2026-05-06T03:59:55+00:00",
+          "feed": "broker_verified"
+        }
+      },
+      {
+        "contract": {
+          "symbol": "INFY26MAY1500PE",
+          "underlying": "INFY",
+          "market": "NSE",
+          "expiry": "2026-05-26",
+          "strike": 1500.0,
+          "right": "P",
+          "multiplier": 400,
+          "is_monthly": true
+        },
+        "quantity": 1,
+        "entry": {
+          "bid": 44.0,
+          "ask": 46.0,
+          "bid_size": 8,
+          "ask_size": 8,
+          "iv": 0.31,
+          "quote_ts": "2026-05-05T09:44:52+00:00",
+          "feed": "broker_verified"
+        },
+        "exit": {
+          "bid": 8.0,
+          "ask": 10.0,
+          "bid_size": 20,
+          "ask_size": 20,
+          "iv": 0.21,
+          "quote_ts": "2026-05-06T03:59:56+00:00",
+          "feed": "broker_verified"
+        }
+      }
+    ]
+  }
+}
