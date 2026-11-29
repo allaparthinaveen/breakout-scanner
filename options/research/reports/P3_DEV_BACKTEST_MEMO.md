@@ -80,3 +80,14 @@ Computed from locally held daily close prices (`data/research_daily/<TICKER>_1d.
   2. Complete P2 Section 9 (**10 real broker quotes** vs Alpaca indicative quotes during market hours) to quantify indicative spread bias.
   3. User explicit `"I sign"` confirmation to stamp `options/registry/SIGNATURE.json` before any FORWARD observation begins.
 - **Hard reminder:** Historical option bars have NO bid/ask spreads, and indicative data is directional only. DEV is NEVER proof; qualification requires passing H0 and passing FORWARD holdout on `VERIFIED` data.
+
+---
+
+## Addendum A (P2.1 Pre-P4 Review Clarifications)
+
+*Appended without modifying the original DEV memo above:*
+
+1. **Horizon mismatch (pre-registration definition flaw, not a market finding):** The `4/248` (`H1a`) and `3/203` (`H1b`) fire rates are caused by a horizon mismatch in the frozen v1 implied-move definition — comparing a `5+ DTE` straddle price (which embeds multiple days of post-event time value) against a 1-day realized earnings move. This is a pre-registration definition flaw, not evidence about market pricing.
+2. **Small-sample filtered rows are not interpretable:** The Section 3B filtered rows (`n=4` for `H1a`, `n=3` for `H1b`) have `n < 30` and are therefore `n<30, not interpretable`. Future report runs enforce this display guard automatically in `stats.py` and `backtest_us.py`.
+3. **Unfiltered control limitations (`n>30`):** The only rows with `n >= 30` — the unfiltered controls (`n=248` for `H1a`, `n=203` for `H1b`) — use 5-minute **trade-bar** prices (last trade per 5-min bar, not mid; biased toward contracts that actually traded in the entry bar) and show **no edge** once any realistic spread is subtracted (`+0.69%` / `+1.35%` at 0% spread).
+4. **DEV universe bias:** The 25-name DEV universe is hand-picked and hindsight-biased; forward qualification requires a pre-frozen, non-cherry-picked universe.

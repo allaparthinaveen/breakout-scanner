@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
-from typing import Sequence
+from typing import Any, Sequence
 
+from options.core.market_calendar import timezone_for_market
 from options.core.types import (
     ChainSnapshot,
     Contract,
@@ -22,6 +23,7 @@ from options.core.types import (
     DataQualityStatus,
     EarningsEvent,
     EarningsTiming,
+    Market,
     Quote,
 )
 
@@ -34,6 +36,9 @@ class RejectionReason(str, Enum):
     MISSING_GREEKS = "missing_greeks"
     STALE_QUOTE = "stale_quote"
     MISSING_EARNINGS_DATE_OR_TIMING = "missing_earnings_date_or_timing"
+    MISSING_EARNINGS_SOURCE = "missing_earnings_source"
+    MISSING_EARNINGS_REVALIDATION = "missing_earnings_revalidation"
+    EARNINGS_REVALIDATION_MISMATCH = "earnings_revalidation_mismatch"
     MISSING_MULTIPLIER = "missing_multiplier"
     INCOMPLETE_OPTION_CHAIN = "incomplete_option_chain"
     MISSING_LEG = "missing_leg"
@@ -307,3 +312,165 @@ class RejectionTracker:
 
     def counts_by_reason(self) -> dict[str, int]:
         return {reason.value: count for reason, count in sorted(self._counts.items(), key=lambda kv: kv[0].value)}
+
+
+@dataclass(frozen=True)
+class EarningsFetchRecord:
+    """Single timestamped earnings lookup from a named source (P2.1 #6)."""
+
+    underlying: str
+    market: Market
+    earnings_date: date | None
+    timing: EarningsTiming
+    source: str
+    fetched_ts: datetime
+
+
+@dataclass(frozen=True)
+class ConfirmedEarningsEvent:
+    """Result of morning + pre-entry earnings revalidation (stores provenance on every row)."""
+
+    underlying: str
+    market: Market
+    earnings_date: date | None
+    timing: EarningsTiming
+    source: str
+    morning_fetched_ts: datetime | None
+    pre_entry_fetched_ts: datetime | None
+    is_confirmed: bool
+    rejection_reasons: tuple[RejectionReason, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "underlying": self.underlying,
+            "market": self.market.value,
+            "earnings_date": self.earnings_date.isoformat() if self.earnings_date else None,
+            "timing": self.timing.value,
+            "source": self.source,
+            "morning_fetched_ts": (
+                self.morning_fetched_ts.isoformat() if self.morning_fetched_ts else None
+            ),
+            "pre_entry_fetched_ts": (
+                self.pre_entry_fetched_ts.isoformat() if self.pre_entry_fetched_ts else None
+            ),
+            "is_confirmed": self.is_confirmed,
+            "rejection_reasons": [r.value for r in self.rejection_reasons],
+            "notes": list(self.notes),
+        }
+
+
+def validate_confirmed_earnings(
+    morning_fetch: EarningsFetchRecord | None,
+    pre_entry_fetch: EarningsFetchRecord | None,
+    *,
+    entry_session_date: date,
+    entry_cutoff_dt: datetime,
+    max_pre_entry_age_min: float = 30.0,
+) -> ConfirmedEarningsEvent:
+    """Enforce P2.1 #6 confirmed-earnings rule.
+
+    An event is usable ONLY if:
+    1. Both morning (of entry session) and pre-entry fetches exist.
+    2. Both carry a named (non-empty) source.
+    3. Both carry a non-None earnings_date and timing in {BMO, AMC} (never UNKNOWN).
+    4. Morning fetch occurred on entry_session_date morning (local market time < 12:00)
+       and strictly before pre-entry fetch.
+    5. Pre-entry fetch occurred on entry_session_date within ``max_pre_entry_age_min``
+       minutes prior to ``entry_cutoff_dt``.
+    6. Morning and pre-entry fetches agree on both earnings_date and timing.
+    Any missing check, drift, or UNKNOWN -> REJECT with explicit reason(s).
+    """
+    ref = pre_entry_fetch or morning_fetch
+    underlying = ref.underlying if ref else ""
+    market = ref.market if ref else Market.US
+    source = (pre_entry_fetch.source if pre_entry_fetch else "") or (
+        morning_fetch.source if morning_fetch else ""
+    )
+    m_ts = morning_fetch.fetched_ts if morning_fetch else None
+    p_ts = pre_entry_fetch.fetched_ts if pre_entry_fetch else None
+
+    reasons: list[RejectionReason] = []
+    notes: list[str] = []
+
+    if morning_fetch is None or pre_entry_fetch is None:
+        reasons.append(RejectionReason.MISSING_EARNINGS_REVALIDATION)
+        notes.append("Both morning and pre-entry earnings fetches are required")
+        return ConfirmedEarningsEvent(
+            underlying=underlying,
+            market=market,
+            earnings_date=ref.earnings_date if ref else None,
+            timing=ref.timing if ref else EarningsTiming.UNKNOWN,
+            source=source.strip(),
+            morning_fetched_ts=m_ts,
+            pre_entry_fetched_ts=p_ts,
+            is_confirmed=False,
+            rejection_reasons=tuple(reasons),
+            notes=tuple(notes),
+        )
+
+    if not morning_fetch.source.strip() or not pre_entry_fetch.source.strip():
+        reasons.append(RejectionReason.MISSING_EARNINGS_SOURCE)
+        notes.append("Earnings source must be explicitly named on both fetches")
+
+    if (
+        morning_fetch.earnings_date is None
+        or pre_entry_fetch.earnings_date is None
+        or morning_fetch.timing == EarningsTiming.UNKNOWN
+        or pre_entry_fetch.timing == EarningsTiming.UNKNOWN
+    ):
+        reasons.append(RejectionReason.MISSING_EARNINGS_DATE_OR_TIMING)
+        notes.append("Earnings date missing or timing is UNKNOWN on one or both fetches")
+
+    if (
+        morning_fetch.fetched_ts.tzinfo is None
+        or pre_entry_fetch.fetched_ts.tzinfo is None
+        or entry_cutoff_dt.tzinfo is None
+    ):
+        reasons.append(RejectionReason.MISSING_EARNINGS_REVALIDATION)
+        notes.append("Fetch and cutoff timestamps must be timezone-aware")
+    else:
+        tz = timezone_for_market(market)
+        m_local = morning_fetch.fetched_ts.astimezone(tz)
+        p_local = pre_entry_fetch.fetched_ts.astimezone(tz)
+
+        if m_local.date() != entry_session_date or m_local.hour >= 12:
+            reasons.append(RejectionReason.MISSING_EARNINGS_REVALIDATION)
+            notes.append(
+                f"Morning fetch {m_local.isoformat()} is not on morning of entry session {entry_session_date.isoformat()}"
+            )
+
+        if p_local.date() != entry_session_date or p_local <= m_local:
+            reasons.append(RejectionReason.MISSING_EARNINGS_REVALIDATION)
+            notes.append("Pre-entry fetch must occur on entry session strictly after morning fetch")
+
+        age_min = (entry_cutoff_dt - pre_entry_fetch.fetched_ts).total_seconds() / 60.0
+        if age_min < 0.0 or age_min > max_pre_entry_age_min:
+            reasons.append(RejectionReason.MISSING_EARNINGS_REVALIDATION)
+            notes.append(
+                f"Pre-entry fetch age ({age_min:.1f}m) outside [0, {max_pre_entry_age_min:.1f}]m window before entry"
+            )
+
+    if (
+        morning_fetch.earnings_date != pre_entry_fetch.earnings_date
+        or morning_fetch.timing != pre_entry_fetch.timing
+    ):
+        reasons.append(RejectionReason.EARNINGS_REVALIDATION_MISMATCH)
+        notes.append(
+            f"Drift between morning ({morning_fetch.earnings_date}, {morning_fetch.timing.value}) "
+            f"and pre-entry ({pre_entry_fetch.earnings_date}, {pre_entry_fetch.timing.value})"
+        )
+
+    deduped = tuple(dict.fromkeys(reasons))
+    return ConfirmedEarningsEvent(
+        underlying=pre_entry_fetch.underlying,
+        market=pre_entry_fetch.market,
+        earnings_date=pre_entry_fetch.earnings_date,
+        timing=pre_entry_fetch.timing,
+        source=pre_entry_fetch.source.strip(),
+        morning_fetched_ts=m_ts,
+        pre_entry_fetched_ts=p_ts,
+        is_confirmed=len(deduped) == 0,
+        rejection_reasons=deduped,
+        notes=tuple(notes),
+    )

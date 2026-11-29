@@ -17,11 +17,14 @@ import random
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from options.core.data_quality import RejectionReason
 from options.core.ledger import MixedVersionReportError
 from options.core.types import DataQualityStatus, FillScenario, QualificationLevel
+
+MIN_INTERPRETABLE_N: int = 30
+NOT_INTERPRETABLE_LABEL: str = "n<30, not interpretable"
 
 INDICATIVE_LIMITATION_NOTE = (
     "INDICATIVE DATA LIMITATION: Results include Alpaca indicative quotes, "
@@ -74,6 +77,70 @@ class ExperimentMetrics:
     rejection_rate: float
     degraded_count: int
     rejected_counts_by_reason: dict[str, int]
+
+    @property
+    def is_interpretable(self) -> bool:
+        return self.sample_size >= MIN_INTERPRETABLE_N
+
+    def render_summary(
+        self, *, min_interpretable_n: int = MIN_INTERPRETABLE_N
+    ) -> dict[str, Any]:
+        """Render display metrics; any metric on n < min_interpretable_n renders guarded label."""
+        n = self.sample_size
+        pct = lambda v: f"{v * 100.0:+.2f}%"  # noqa: E731
+        pct_u = lambda v: f"{v * 100.0:.2f}%"  # noqa: E731
+        num = lambda v: f"{v:.2f}"  # noqa: E731
+
+        return {
+            "sample_size": n,
+            "win_rate": format_metric_guarded(
+                self.win_rate, n=n, formatter=pct_u, min_interpretable_n=min_interpretable_n
+            ),
+            "expectancy": format_metric_guarded(
+                self.expectancy, n=n, formatter=pct, min_interpretable_n=min_interpretable_n
+            ),
+            "profit_factor": format_metric_guarded(
+                self.profit_factor, n=n, formatter=num, min_interpretable_n=min_interpretable_n
+            ),
+            "average_loss": format_metric_guarded(
+                self.average_loss, n=n, formatter=pct, min_interpretable_n=min_interpretable_n
+            ),
+            "tail_loss_p05": format_metric_guarded(
+                self.tail_loss_p05, n=n, formatter=pct, min_interpretable_n=min_interpretable_n
+            ),
+            "worst_trade": format_metric_guarded(
+                self.worst_trade, n=n, formatter=pct, min_interpretable_n=min_interpretable_n
+            ),
+            "max_drawdown": format_metric_guarded(
+                self.max_drawdown, n=n, formatter=pct_u, min_interpretable_n=min_interpretable_n
+            ),
+            "bootstrap_ci_lower": format_metric_guarded(
+                self.bootstrap_ci.lower, n=n, formatter=pct, min_interpretable_n=min_interpretable_n
+            ),
+            "trade_frequency_per_month": format_metric_guarded(
+                self.trade_frequency_per_month,
+                n=n,
+                formatter=num,
+                min_interpretable_n=min_interpretable_n,
+            ),
+            "rejection_rate": f"{self.rejection_rate * 100.0:.1f}%",
+            "degraded_count": self.degraded_count,
+        }
+
+
+def format_metric_guarded(
+    value: float | None,
+    *,
+    n: int,
+    formatter: Callable[[float], str],
+    min_interpretable_n: int = MIN_INTERPRETABLE_N,
+) -> str:
+    """Format a statistical metric, guarding n < 30 as 'n<30, not interpretable'."""
+    if n < min_interpretable_n:
+        return NOT_INTERPRETABLE_LABEL
+    if value is None:
+        return "N/A"
+    return formatter(value)
 
 
 @dataclass(frozen=True)

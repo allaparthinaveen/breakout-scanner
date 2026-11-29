@@ -45,12 +45,14 @@ from options.core.market_calendar import (
 )
 from options.core.stats import (
     INDICATIVE_LIMITATION_NOTE,
+    MIN_INTERPRETABLE_N,
     MatchedControlComparison,
     QualificationReport,
     TradeObservation,
     bootstrap_mean_ci,
     compare_matched_control,
     evaluate_qualification,
+    format_metric_guarded,
     percentile,
 )
 from options.core.types import (
@@ -1340,12 +1342,17 @@ def render_dev_memo_markdown(
     for st in strategies:
         se = st.qualification.scenario_expectancies
         pm = st.qualification.primary_metrics
+        n_filt = pm.sample_size
+        pct_fmt = lambda v: f"{v * 100.0:+.2f}%"  # noqa: E731
         lines.append(
             f"| `{st.experiment_id}` | `{st.config_hash[:8]}` | {st.total_candidates} | "
             f"{st.usable_option_events} ({st.usable_pct * 100:.1f}%) | {st.filtered_events} | {st.control_events} | "
-            f"{_fmt_pct(se.get(FillScenario.MID))} | {_fmt_pct(se.get(FillScenario.P75))} | "
-            f"{_fmt_pct(se.get(FillScenario.FULL))} | {_fmt_pct(se.get(FillScenario.STRESS2X))} | "
-            f"{_fmt_pct(pm.bootstrap_ci.lower)} | {pm.rejection_rate * 100:.1f}% | `{st.qualification.level.value}` |"
+            f"{format_metric_guarded(se.get(FillScenario.MID), n=n_filt, formatter=pct_fmt, min_interpretable_n=MIN_INTERPRETABLE_N)} | "
+            f"{format_metric_guarded(se.get(FillScenario.P75), n=n_filt, formatter=pct_fmt, min_interpretable_n=MIN_INTERPRETABLE_N)} | "
+            f"{format_metric_guarded(se.get(FillScenario.FULL), n=n_filt, formatter=pct_fmt, min_interpretable_n=MIN_INTERPRETABLE_N)} | "
+            f"{format_metric_guarded(se.get(FillScenario.STRESS2X), n=n_filt, formatter=pct_fmt, min_interpretable_n=MIN_INTERPRETABLE_N)} | "
+            f"{format_metric_guarded(pm.bootstrap_ci.lower, n=n_filt, formatter=pct_fmt, min_interpretable_n=MIN_INTERPRETABLE_N)} | "
+            f"{pm.rejection_rate * 100:.1f}% | `{st.qualification.level.value}` |"
         )
 
     if bar_only_summaries:
@@ -1354,21 +1361,29 @@ def render_dev_memo_markdown(
                 "",
                 f"## 3B. 2024–2026 Alpaca Historical Option Bars Diagnostic ({BARS_TABLE_LABEL})",
                 "",
-                "> **NO BID/ASK SPREADS OBSERVED:** Live P2 proved Alpaca REST has no historical option quotes (`/v1beta1/options/quotes` → HTTP 404) and `/snapshots` is latest-only. The table below uses real 5-minute historical option **trade bars** (`HTTP 200` since Feb 2024) as a MID-proxy diagnostic only, plus synthetic round-trip spread haircut stress bands (3%, 6% H0 limit, 12% 2x H0). **Cannot qualify any hypothesis (`H0` & `FULL` remain `INSUFFICIENT_DATA` until P4 live snapshots).** H2 is omitted here because historical bars contain no `IV30` (Rule R6 rejects missing IV).",
+                "> **NO BID/ASK SPREADS OBSERVED:** Live P2 proved Alpaca REST has no historical option quotes (`/v1beta1/options/quotes` → HTTP 404) and `/snapshots` is latest-only. The table below uses real 5-minute historical option **trade bars** (`HTTP 200` since Feb 2024) as a MID-proxy diagnostic only, plus synthetic round-trip spread haircut stress bands (3%, 6% H0 limit, 12% 2x H0). **Cannot qualify any hypothesis (`H0` & `FULL` remain `INSUFFICIENT_DATA` until P4 live snapshots).** H2 is omitted here because historical bars contain no `IV30` (Rule R6 rejects missing IV). Any metric computed on `n < 30` renders as `n<30, not interpretable`.",
                 "",
                 "| Experiment | Hash (8) | 2024+ Events | Usable Bars (%) | Filtered (<=0.8x) | Control | Med Implied Move | Med Imp/Real Ratio | Bars-Only Filtered Mean R (0% Spread) | Bars-Only 90% Boot LB | Bars-Only Control Mean R | Stress @ 3% Spread | Stress @ 6% Spread (H0 Cap) | Stress @ 12% Spread (2x H0) |",
                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
+        pct_fmt = lambda v: f"{v * 100.0:+.2f}%"  # noqa: E731
+        pct_u_fmt = lambda v: f"{v * 100.0:.2f}%"  # noqa: E731
+        ratio_fmt = lambda v: f"{v:.2f}x"  # noqa: E731
         for b in bar_only_summaries:
-            ratio_s = f"{b.median_implied_to_realized:.2f}x" if b.median_implied_to_realized is not None else "N/A"
+            nf = b.filtered_events
+            nc = b.control_events
             lines.append(
                 f"| `{b.experiment_id}` | `{b.config_hash[:8]}` | {b.total_2024plus_events} | "
-                f"{b.usable_bar_events} ({b.usable_pct * 100:.1f}%) | {b.filtered_events} | {b.control_events} | "
-                f"{_fmt_pct_unsigned(b.median_implied_move)} | {ratio_s} | "
-                f"{_fmt_pct(b.filtered_mean_r_bars_only)} | {_fmt_pct(b.filtered_boot_lb_bars_only)} | "
-                f"{_fmt_pct(b.control_mean_r_bars_only)} | {_fmt_pct(b.filtered_mean_r_3pct_haircut)} | "
-                f"{_fmt_pct(b.filtered_mean_r_6pct_haircut)} | {_fmt_pct(b.filtered_mean_r_12pct_haircut)} |"
+                f"{b.usable_bar_events} ({b.usable_pct * 100:.1f}%) | {nf} | {nc} | "
+                f"{format_metric_guarded(b.median_implied_move, n=nc, formatter=pct_u_fmt)} | "
+                f"{format_metric_guarded(b.median_implied_to_realized, n=nc, formatter=ratio_fmt)} | "
+                f"{format_metric_guarded(b.filtered_mean_r_bars_only, n=nf, formatter=pct_fmt)} | "
+                f"{format_metric_guarded(b.filtered_boot_lb_bars_only, n=nf, formatter=pct_fmt)} | "
+                f"{format_metric_guarded(b.control_mean_r_bars_only, n=nc, formatter=pct_fmt)} | "
+                f"{format_metric_guarded(b.filtered_mean_r_3pct_haircut, n=nf, formatter=pct_fmt)} | "
+                f"{format_metric_guarded(b.filtered_mean_r_6pct_haircut, n=nf, formatter=pct_fmt)} | "
+                f"{format_metric_guarded(b.filtered_mean_r_12pct_haircut, n=nf, formatter=pct_fmt)} |"
             )
 
     lines.extend(

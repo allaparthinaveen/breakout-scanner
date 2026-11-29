@@ -16,10 +16,12 @@ from options.research.probe_alpaca import (
     HttpResponse,
     PROD_DATA_HOST,
     SANDBOX_DATA_HOST,
+    check_quote_trade_sanity,
     classify_et_timestamp_timing,
     compare_broker_quotes,
     inspect_snapshot_fields,
     probe_yfinance_earnings,
+    redact_raw_payload,
     render_probe_markdown,
     run_probe,
 )
@@ -138,20 +140,26 @@ def test_five_dimensions_and_report_render_with_fixtures() -> None:
     )
 
     assert report["credentials_present"] is True
-    assert report["dim1_account_env"]["account_number_prefix"] == "PA"
+    assert report["dim1_account_env"]["trading_host_called"] is False
     assert report["dim2_api_auth"]["authenticated"] is True
     assert report["dim3_market_data_host"]["prod_contracts"] == 2
     assert report["dim3_market_data_host"]["sandbox_contracts"] == 1
-    assert report["dim3_market_data_host"]["overlapping_symbols"] == []
+    assert "overlapping_symbols" not in report["dim3_market_data_host"]
+    assert "authenticity_conclusion" in report["dim3_market_data_host"]
     assert report["dim4_subscription"]["feeds"]["indicative"]["http_status"] == 200
     assert report["dim4_subscription"]["feeds"]["opra"]["http_status"] == 403
 
-    # Field inventory preserves missing None fields without fabricating
-    fc = report["dim5_feed_quality"]["feeds"]["indicative"]["inventory"]["field_counts"]
+    # Field inventory preserves missing None fields and distinguishes ABSENT vs PARSE_FAILED
+    inv = report["dim5_feed_quality"]["feeds"]["indicative"]["inventory"]
+    fc = inv["field_counts"]
+    fd = inv["field_diagnostics"]
     assert fc["bid"] == 2
     assert fc["bid_size"] == 1  # second contract had bid_size=null
     assert fc["iv"] == 1        # second contract had iv=null
     assert fc["open_interest"] == 1
+    assert fd["iv"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 1}
+    assert fd["greeks"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 1}
+    assert fd["open_interest"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 1}
 
     # 2024 historical depth
     bars_2024 = [
@@ -243,3 +251,110 @@ def test_known_earnings_benchmark_cohorts_and_provenance() -> None:
     assert len(pre_2024) == 10
     assert len(non_mega) == 5
     assert all(bool(e.get("source")) for e in events)
+
+
+def test_absent_in_response_vs_parse_failed_for_iv_greeks_oi() -> None:
+    snaps = {
+        "ABSENT_CONTRACT": {
+            "latestQuote": {"bp": 1.0, "ap": 1.2, "bs": 5, "as": 5, "t": "2026-05-05T14:00:00Z"}
+            # iv, greeks, openInterest keys completely absent
+        },
+        "PARSE_FAIL_CONTRACT": {
+            "latestQuote": {"bp": 1.0, "ap": 1.2, "bs": 5, "as": 5, "t": "2026-05-05T14:00:00Z"},
+            "impliedVolatility": "not-a-float",
+            "greeks": {"delta": None, "vega": "bad"},
+            "openInterest": None,
+        },
+        "VALID_CONTRACT": {
+            "latestQuote": {"bp": 1.0, "ap": 1.2, "bs": 5, "as": 5, "t": "2026-05-05T14:00:00Z"},
+            "impliedVolatility": 0.35,
+            "greeks": {"delta": 0.5, "gamma": 0.02, "theta": -0.05, "vega": 0.12},
+            "openInterest": 1200,
+        },
+    }
+    inv = inspect_snapshot_fields(snaps)
+    fd = inv["field_diagnostics"]
+    assert fd["iv"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 1, "PARSE_FAILED": 1}
+    assert fd["greeks"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 1, "PARSE_FAILED": 1}
+    assert fd["open_interest"] == {"PRESENT": 1, "ABSENT_IN_RESPONSE": 1, "PARSE_FAILED": 1}
+
+
+def test_save_raw_redacts_secrets_and_account_ids(tmp_path: Path) -> None:
+    raw_in = {
+        "account_number": "PA123456",
+        "id": "uuid-secret-acct",
+        "APCA-API-KEY-ID": "PKSECRET",
+        "APCA-API-SECRET-KEY": "SUPERSECRET",
+        "nested": {"authorization": "Bearer xyz", "bid": 4.20},
+    }
+    redacted = redact_raw_payload(raw_in)
+    assert redacted["account_number"] == "[REDACTED]"
+    assert redacted["id"] == "[REDACTED]"
+    assert redacted["APCA-API-KEY-ID"] == "[REDACTED]"
+    assert redacted["APCA-API-SECRET-KEY"] == "[REDACTED]"
+    assert redacted["nested"]["authorization"] == "[REDACTED]"
+    assert redacted["nested"]["bid"] == 4.20
+
+    fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    client = FakeReadOnlyHttpClient(fixtures)
+    flags = load_flags(
+        env={
+            "OPTIONS_ALPACA_KEY_ID": "PK_DO_NOT_LEAK",
+            "OPTIONS_ALPACA_SECRET": "SEC_DO_NOT_LEAK",
+        }
+    )
+    raw_dir = tmp_path / "raw"
+    report = run_probe(
+        flags=flags,
+        http_client=client,
+        run_yfinance=False,
+        save_raw=True,
+        raw_dir=raw_dir,
+        burst_calls=1,
+    )
+    saved = report.get("raw_files_saved", [])
+    assert len(saved) > 0
+    for fpath in saved:
+        content = Path(fpath).read_text(encoding="utf-8")
+        assert "PK_DO_NOT_LEAK" not in content
+        assert "SEC_DO_NOT_LEAK" not in content
+
+
+def test_quote_trade_sanity_checks_inside_near_outside_and_timestamps() -> None:
+    t1 = {
+        "INSIDE": {
+            "latestQuote": {"bp": 4.00, "ap": 4.40, "t": "2026-05-05T14:00:00Z"},
+            "latestTrade": {"p": 4.20},
+        },
+        "NEAR": {
+            "latestQuote": {"bp": 4.00, "ap": 4.40, "t": "2026-05-05T14:00:00Z"},
+            "latestTrade": {"p": 4.60},  # within 1x spread (0.40) of ask
+        },
+        "OUTSIDE": {
+            "latestQuote": {"bp": 4.00, "ap": 4.40, "t": "2026-05-05T14:00:05Z"},
+            "latestTrade": {"p": 6.50},
+        },
+    }
+    t2 = {
+        "INSIDE": {
+            "latestQuote": {"bp": 4.05, "ap": 4.45, "t": "2026-05-05T14:00:03Z"},
+        },
+        "NEAR": {
+            "latestQuote": {"bp": 4.00, "ap": 4.40, "t": "2026-05-05T14:00:00Z"},
+        },
+        "OUTSIDE": {
+            "latestQuote": {"bp": 4.00, "ap": 4.40, "t": "2026-05-05T14:00:01Z"},
+        },
+    }
+    res = check_quote_trade_sanity(t1, t2)
+    assert res["checked_trades"] == 3
+    assert res["inside_quote_count"] == 1
+    assert res["near_quote_count"] == 2
+    assert res["outside_quote_count"] == 1
+    assert res["timestamp_progression"] == {
+        "common_symbols": 3,
+        "advanced": 1,
+        "unchanged": 1,
+        "regressed": 1,
+        "missing_ts": 0,
+    }

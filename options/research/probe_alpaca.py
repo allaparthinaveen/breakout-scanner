@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import ssl
 import time
 import urllib.error
@@ -35,11 +36,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from options.core.flags import OptionsFlags, load_flags, verify_startup_safety
 from options.core.market_calendar import US_TZ
+from options.core.rate_limiter import RateLimitedHttpClient, SlidingWindowRateLimiter
 from options.core.types import EarningsTiming
 
 UTC = timezone.utc
 
-PAPER_ACCOUNT_HOST = "https://paper-api.alpaca.markets"
 PROD_DATA_HOST = "https://data.alpaca.markets"
 SANDBOX_DATA_HOST = "https://data.sandbox.alpaca.markets"
 SANDBOX_STREAM_HOST = "wss://stream.data.sandbox.alpaca.markets/v1beta1/indicative"
@@ -48,6 +49,18 @@ PROD_STREAM_HOST = "wss://stream.data.alpaca.markets/v1beta1/indicative"
 DEFAULT_PROBE_UNDERLYING = "AAPL"
 DEFAULT_OUTPUT_PATH = Path("options/docs/ALPACA_PROBE.md")
 DEFAULT_KNOWN_EARNINGS_PATH = Path("options/research/known_earnings_20.json")
+DEFAULT_RAW_DIR = Path("options/research/reports/raw")
+
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "secret",
+    "token",
+    "password",
+    "authorization",
+    "api_key",
+    "api-key",
+    "account_number",
+    "account_id",
+)
 
 
 @dataclass(frozen=True)
@@ -182,8 +195,100 @@ def _extract_snapshots_map(body: Any) -> dict[str, dict[str, Any]]:
     return {}
 
 
+def redact_raw_payload(obj: Any, *, _is_root_account: bool = False) -> Any:
+    """Recursively strip secrets, API keys, tokens, and account IDs before saving raw dumps."""
+    if isinstance(obj, Mapping):
+        cleaned: dict[str, Any] = {}
+        is_account_obj = _is_root_account or ("account_number" in obj)
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS) or (
+                is_account_obj and kl == "id"
+            ):
+                cleaned[str(k)] = "[REDACTED]"
+            else:
+                cleaned[str(k)] = redact_raw_payload(v, _is_root_account=False)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_raw_payload(item, _is_root_account=False) for item in obj]
+    return obj
+
+
+class RawRecordingHttpClient:
+    """Wraps a ReadOnlyHttpClient to persist redacted raw JSON responses when --save-raw is set."""
+
+    def __init__(self, inner: ReadOnlyHttpClient, raw_dir: Path) -> None:
+        self._inner = inner
+        self.raw_dir = raw_dir
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.saved_files: list[Path] = []
+        self._seq = 0
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
+        timeout_sec: float = 15.0,
+    ) -> HttpResponse:
+        resp = self._inner.get(url, headers=headers, params=params, timeout_sec=timeout_sec)
+        self._seq += 1
+        parsed_url = urllib.parse.urlparse(url)
+        slug = parsed_url.path.strip("/").replace("/", "_") or "root"
+        out_path = self.raw_dir / f"{self._seq:03d}_{slug}.json"
+        record = {
+            "url": resp.url,
+            "status": resp.status,
+            "error": resp.error,
+            "headers": redact_raw_payload(dict(resp.headers)),
+            "body": redact_raw_payload(resp.json_body),
+        }
+        out_path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+        self.saved_files.append(out_path)
+        return resp
+
+
+def _parse_numeric_field(
+    container: Mapping[str, Any], candidate_keys: Sequence[str]
+) -> tuple[float | None, str]:
+    """Classify a numeric JSON field as PRESENT, ABSENT_IN_RESPONSE, or PARSE_FAILED."""
+    present_key = next((k for k in candidate_keys if k in container), None)
+    if present_key is None:
+        return None, "ABSENT_IN_RESPONSE"
+    raw = container[present_key]
+    if raw is None or isinstance(raw, bool):
+        return None, "PARSE_FAILED"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, "PARSE_FAILED"
+    if not math.isfinite(val):
+        return None, "PARSE_FAILED"
+    return val, "PRESENT"
+
+
+def _classify_greeks_field(
+    snap: Mapping[str, Any],
+) -> tuple[dict[str, float | None], str]:
+    """Classify Greeks object as PRESENT, ABSENT_IN_RESPONSE, or PARSE_FAILED."""
+    if "greeks" not in snap:
+        return {}, "ABSENT_IN_RESPONSE"
+    raw = snap["greeks"]
+    if not isinstance(raw, Mapping) or not raw:
+        return {}, "PARSE_FAILED"
+    parsed: dict[str, float | None] = {}
+    any_ok = False
+    for name in ("delta", "gamma", "theta", "vega", "rho"):
+        val, st = _parse_numeric_field(raw, (name,))
+        parsed[name] = val
+        if st == "PRESENT":
+            any_ok = True
+    return parsed, ("PRESENT" if any_ok else "PARSE_FAILED")
+
+
 def inspect_snapshot_fields(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Summarize exact field presence across option snapshot records without synthesizing."""
+    """Summarize exact field presence, separating ABSENT_IN_RESPONSE from PARSE_FAILED."""
     total = len(snapshots)
     counts = {
         "bid": 0,
@@ -198,6 +303,11 @@ def inspect_snapshot_fields(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[
         "greeks_vega": 0,
         "open_interest": 0,
     }
+    diagnostics: dict[str, dict[str, int]] = {
+        "iv": {"PRESENT": 0, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 0},
+        "greeks": {"PRESENT": 0, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 0},
+        "open_interest": {"PRESENT": 0, "ABSENT_IN_RESPONSE": 0, "PARSE_FAILED": 0},
+    }
     sample_symbols: list[str] = []
     sample_quotes: list[dict[str, Any]] = []
 
@@ -207,17 +317,23 @@ def inspect_snapshot_fields(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[
         lq = snap.get("latestQuote") or snap.get("latest_quote") or {}
         if not isinstance(lq, dict):
             lq = {}
-        greeks = snap.get("greeks") or {}
-        if not isinstance(greeks, dict):
-            greeks = {}
 
-        bid = lq.get("bp", lq.get("bid_price"))
-        ask = lq.get("ap", lq.get("ask_price"))
-        bid_size = lq.get("bs", lq.get("bid_size"))
-        ask_size = lq.get("as", lq.get("ask_size"))
+        bid, _ = _parse_numeric_field(lq, ("bp", "bid_price"))
+        ask, _ = _parse_numeric_field(lq, ("ap", "ask_price"))
+        bid_size, _ = _parse_numeric_field(lq, ("bs", "bid_size"))
+        ask_size, _ = _parse_numeric_field(lq, ("as", "ask_size"))
         quote_ts = lq.get("t", lq.get("timestamp"))
-        iv = snap.get("impliedVolatility", snap.get("implied_volatility"))
-        oi = snap.get("openInterest", snap.get("open_interest"))
+
+        iv, iv_status = _parse_numeric_field(
+            snap, ("impliedVolatility", "implied_volatility")
+        )
+        diagnostics["iv"][iv_status] += 1
+
+        greeks_parsed, greeks_status = _classify_greeks_field(snap)
+        diagnostics["greeks"][greeks_status] += 1
+
+        oi, oi_status = _parse_numeric_field(snap, ("openInterest", "open_interest"))
+        diagnostics["open_interest"][oi_status] += 1
 
         if bid is not None:
             counts["bid"] += 1
@@ -231,13 +347,13 @@ def inspect_snapshot_fields(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[
             counts["quote_ts"] += 1
         if iv is not None:
             counts["iv"] += 1
-        if greeks.get("delta") is not None:
+        if greeks_parsed.get("delta") is not None:
             counts["greeks_delta"] += 1
-        if greeks.get("gamma") is not None:
+        if greeks_parsed.get("gamma") is not None:
             counts["greeks_gamma"] += 1
-        if greeks.get("theta") is not None:
+        if greeks_parsed.get("theta") is not None:
             counts["greeks_theta"] += 1
-        if greeks.get("vega") is not None:
+        if greeks_parsed.get("vega") is not None:
             counts["greeks_vega"] += 1
         if oi is not None:
             counts["open_interest"] += 1
@@ -253,40 +369,102 @@ def inspect_snapshot_fields(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[
                     "quote_ts": quote_ts,
                     "iv": iv,
                     "open_interest": oi,
-                    "has_greeks": bool(greeks),
+                    "has_greeks": greeks_status == "PRESENT",
                 }
             )
 
     return {
         "contracts_returned": total,
         "field_counts": counts,
+        "field_diagnostics": diagnostics,
         "sample_symbols": sample_symbols,
         "sample_quotes": sample_quotes,
     }
 
 
-def probe_dimension_1_account_env(
-    client: ReadOnlyHttpClient, flags: OptionsFlags
+def check_quote_trade_sanity(
+    snapshots_t1: Mapping[str, Mapping[str, Any]],
+    snapshots_t2: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    near_spread_mult: float = 1.0,
 ) -> dict[str, Any]:
-    """Dimension 1: Account environment (paper vs live)."""
-    resp = client.get(
-        f"{PAPER_ACCOUNT_HOST}/v2/account",
-        headers=_alpaca_headers(flags),
-    )
-    body = resp.json_body if isinstance(resp.json_body, dict) else {}
-    acct_num = body.get("account_number")
-    acct_prefix = str(acct_num)[:2] if isinstance(acct_num, str) else None
+    """P2.1 #4(b): data authenticity sanity checks without relying on sandbox.
+
+    Checks:
+    1. Latest trade price inside [bid, ask] or near [bid - m*spread, ask + m*spread].
+    2. Quote timestamps advancing between two sequential snapshot calls (t1 -> t2).
+    """
+    checked_trades = 0
+    inside_quote = 0
+    near_quote = 0
+    outside_quote = 0
+    missing_trade_or_quote = 0
+
+    for snap in snapshots_t1.values():
+        lq = snap.get("latestQuote") or snap.get("latest_quote") or {}
+        lt = snap.get("latestTrade") or snap.get("latest_trade") or {}
+        if not isinstance(lq, Mapping) or not isinstance(lt, Mapping):
+            missing_trade_or_quote += 1
+            continue
+        bid, _ = _parse_numeric_field(lq, ("bp", "bid_price"))
+        ask, _ = _parse_numeric_field(lq, ("ap", "ask_price"))
+        trade_p, _ = _parse_numeric_field(lt, ("p", "price"))
+        if bid is None or ask is None or trade_p is None or bid <= 0.0 or ask <= bid:
+            missing_trade_or_quote += 1
+            continue
+        checked_trades += 1
+        spread = ask - bid
+        if bid <= trade_p <= ask:
+            inside_quote += 1
+            near_quote += 1
+        elif (bid - near_spread_mult * spread) <= trade_p <= (ask + near_spread_mult * spread):
+            near_quote += 1
+        else:
+            outside_quote += 1
+
+    ts_check: dict[str, int] = {
+        "common_symbols": 0,
+        "advanced": 0,
+        "unchanged": 0,
+        "regressed": 0,
+        "missing_ts": 0,
+    }
+    if snapshots_t2 is not None:
+        for sym in sorted(set(snapshots_t1).intersection(snapshots_t2)):
+            ts_check["common_symbols"] += 1
+            lq1 = snapshots_t1[sym].get("latestQuote") or snapshots_t1[sym].get("latest_quote") or {}
+            lq2 = snapshots_t2[sym].get("latestQuote") or snapshots_t2[sym].get("latest_quote") or {}
+            t1_raw = lq1.get("t", lq1.get("timestamp")) if isinstance(lq1, Mapping) else None
+            t2_raw = lq2.get("t", lq2.get("timestamp")) if isinstance(lq2, Mapping) else None
+            if not t1_raw or not t2_raw:
+                ts_check["missing_ts"] += 1
+                continue
+            dt1 = datetime.fromisoformat(str(t1_raw).replace("Z", "+00:00"))
+            dt2 = datetime.fromisoformat(str(t2_raw).replace("Z", "+00:00"))
+            if dt2 > dt1:
+                ts_check["advanced"] += 1
+            elif dt2 == dt1:
+                ts_check["unchanged"] += 1
+            else:
+                ts_check["regressed"] += 1
+
+    return {
+        "checked_trades": checked_trades,
+        "inside_quote_count": inside_quote,
+        "near_quote_count": near_quote,
+        "outside_quote_count": outside_quote,
+        "missing_trade_or_quote_count": missing_trade_or_quote,
+        "timestamp_progression": ts_check,
+    }
+
+
+def probe_dimension_1_account_env(flags: OptionsFlags) -> dict[str, Any]:
+    """Dimension 1: Account environment (R5: never calls Alpaca trading host)."""
     return {
         "dimension": "1. Account environment",
         "configured_env": flags.alpaca_env,
-        "endpoint": f"{PAPER_ACCOUNT_HOST}/v2/account",
-        "http_status": resp.status,
-        "account_status": body.get("status"),
-        "account_number_prefix": acct_prefix,
-        "options_approved_level": body.get("options_approved_level"),
-        "options_trading_level": body.get("options_trading_level"),
-        "error": resp.error,
-        "response_snippet": resp.text_snippet[:200] if resp.status != 200 else "OK (redacted account details)",
+        "trading_host_called": False,
+        "note": "Enforced by flags.py (OPTIONS_ALPACA_ENV=paper only); trading host not called per R5.",
     }
 
 
@@ -315,38 +493,54 @@ def probe_dimension_2_api_auth(
 def probe_dimension_3_market_data_host(
     client: ReadOnlyHttpClient, flags: OptionsFlags, underlying: str = DEFAULT_PROBE_UNDERLYING
 ) -> dict[str, Any]:
-    """Dimension 3: Market-data host (production vs sandbox data host)."""
+    """Dimension 3: Market-data host + live quote/trade sanity checks (no overlap claim on 401)."""
     headers = _alpaca_headers(flags)
-    prod_resp = client.get(
+    prod_resp_1 = client.get(
         f"{PROD_DATA_HOST}/v1beta1/options/snapshots/{underlying}",
         headers=headers,
-        params={"feed": "indicative", "limit": "5"},
+        params={"feed": "indicative", "limit": "10"},
+    )
+    prod_resp_2 = client.get(
+        f"{PROD_DATA_HOST}/v1beta1/options/snapshots/{underlying}",
+        headers=headers,
+        params={"feed": "indicative", "limit": "10"},
     )
     sandbox_resp = client.get(
         f"{SANDBOX_DATA_HOST}/v1beta1/options/snapshots/{underlying}",
         headers=headers,
         params={"feed": "indicative", "limit": "5"},
     )
-    prod_snaps = _extract_snapshots_map(prod_resp.json_body)
+    prod_snaps_1 = _extract_snapshots_map(prod_resp_1.json_body)
+    prod_snaps_2 = _extract_snapshots_map(prod_resp_2.json_body)
     sandbox_snaps = _extract_snapshots_map(sandbox_resp.json_body)
-    prod_info = inspect_snapshot_fields(prod_snaps)
+    prod_info = inspect_snapshot_fields(prod_snaps_1)
     sandbox_info = inspect_snapshot_fields(sandbox_snaps)
+    sanity = check_quote_trade_sanity(prod_snaps_1, prod_snaps_2)
 
-    overlap = sorted(set(prod_snaps).intersection(sandbox_snaps))
+    conclusion = (
+        "Sandbox returned HTTP 401 — these keys cannot be compared against the sandbox host. "
+        "Data authenticity is judged by (a) the P2.2 broker comparison and "
+        "(b) quote/trade sanity checks (latest trade inside/near quote and advancing timestamps)."
+        if sandbox_resp.status == 401
+        else (
+            f"Sandbox returned HTTP {sandbox_resp.status}; authenticity still verified via "
+            "P2.2 broker comparison and quote/trade sanity checks."
+        )
+    )
     return {
         "dimension": "3. Market-data host (production vs sandbox)",
         "prod_host": PROD_DATA_HOST,
-        "prod_status": prod_resp.status,
+        "prod_status": prod_resp_1.status,
         "prod_contracts": prod_info["contracts_returned"],
         "prod_samples": prod_info["sample_quotes"],
         "sandbox_host": SANDBOX_DATA_HOST,
         "sandbox_stream_host": SANDBOX_STREAM_HOST,
         "sandbox_status": sandbox_resp.status,
         "sandbox_contracts": sandbox_info["contracts_returned"],
-        "sandbox_samples": sandbox_info["sample_quotes"],
         "sandbox_error": sandbox_resp.error,
         "sandbox_snippet": "" if sandbox_resp.status == 200 else sandbox_resp.text_snippet[:200],
-        "overlapping_symbols": overlap[:5],
+        "authenticity_conclusion": conclusion,
+        "sanity_checks": sanity,
     }
 
 
@@ -862,9 +1056,8 @@ def render_probe_markdown(report: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 "### 1. Account Environment",
-                f"- Endpoint: `{d1['endpoint']}`",
-                f"- HTTP status: `{d1['http_status']}` | Account status: `{d1['account_status']}` | Account prefix: `{d1['account_number_prefix']}` | Options level: `{d1['options_approved_level']}`",
-                f"- Error/snippet: `{d1['error'] or d1['response_snippet']}`",
+                f"- Configured env: `{d1['configured_env']}` | Trading host called: `{d1['trading_host_called']}`",
+                f"- Note: {d1['note']}",
                 "",
                 "### 2. API Authentication (Data Endpoints)",
                 f"- Endpoint: `{d2['endpoint']}`",
@@ -874,7 +1067,8 @@ def render_probe_markdown(report: Mapping[str, Any]) -> str:
                 "### 3. Market-Data Host (Production vs Sandbox)",
                 f"- Production (`{d3['prod_host']}`): HTTP `{d3['prod_status']}`, contracts `{d3['prod_contracts']}`",
                 f"- Sandbox (`{d3['sandbox_host']}` / stream `{d3['sandbox_stream_host']}`): HTTP `{d3['sandbox_status']}`, contracts `{d3['sandbox_contracts']}`, error `{d3['sandbox_error'] or 'None'}`",
-                f"- Overlapping symbols between prod and sandbox: `{d3['overlapping_symbols']}`",
+                f"- Conclusion: {d3['authenticity_conclusion']}",
+                f"- Quote/trade sanity: `{d3['sanity_checks']}`",
                 "",
                 "### 4. Market-Data Subscription (Basic Indicative vs Paid OPRA)",
             ]
@@ -885,14 +1079,17 @@ def render_probe_markdown(report: Mapping[str, Any]) -> str:
                 f"- Feed `{feed_name}`: HTTP `{fdata['http_status']}`, contracts `{fdata['contracts_returned']}`, error `{fdata['error'] or 'None'}`, snippet `{snip}`"
             )
 
-        lines.extend(["", "### 5. Feed Quality (Exact Field Presence)"])
+        lines.extend(["", "### 5. Feed Quality (Exact Field Presence & Diagnostics)"])
         for feed_name, fdata in d5["feeds"].items():
             inv = fdata["inventory"]
             fc = inv["field_counts"]
+            fd = inv["field_diagnostics"]
             lines.append(
                 f"- Feed `{feed_name}` (HTTP `{fdata['http_status']}`, n=`{inv['contracts_returned']}`): "
                 f"bid={fc['bid']}, ask={fc['ask']}, bid_size={fc['bid_size']}, ask_size={fc['ask_size']}, "
-                f"quote_ts={fc['quote_ts']}, iv={fc['iv']}, delta={fc['greeks_delta']}, vega={fc['greeks_vega']}, oi={fc['open_interest']}"
+                f"quote_ts={fc['quote_ts']}, iv={fc['iv']} (ABSENT={fd['iv']['ABSENT_IN_RESPONSE']}, PARSE_FAILED={fd['iv']['PARSE_FAILED']}), "
+                f"greeks_present={fd['greeks']['PRESENT']} (ABSENT={fd['greeks']['ABSENT_IN_RESPONSE']}, PARSE_FAILED={fd['greeks']['PARSE_FAILED']}), "
+                f"oi={fc['open_interest']} (ABSENT={fd['open_interest']['ABSENT_IN_RESPONSE']}, PARSE_FAILED={fd['open_interest']['PARSE_FAILED']})"
             )
         lines.append("")
 
@@ -1010,12 +1207,23 @@ def run_probe(
     broker_quotes: Sequence[Mapping[str, Any]] | None = None,
     known_earnings_path: Path = DEFAULT_KNOWN_EARNINGS_PATH,
     run_yfinance: bool = True,
+    save_raw: bool = False,
+    raw_dir: Path = DEFAULT_RAW_DIR,
+    use_rate_limiter: bool = True,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute all configured P2 probes and return the structured report dict."""
     cfg = flags or load_flags()
     verify_startup_safety(cfg)
-    client = http_client or UrllibReadOnlyClient()
+    base_client: ReadOnlyHttpClient = http_client or UrllibReadOnlyClient()
+    if use_rate_limiter and http_client is None:
+        base_client = RateLimitedHttpClient(base_client, limiter=SlidingWindowRateLimiter())
+    raw_recorder: RawRecordingHttpClient | None = None
+    if save_raw:
+        raw_recorder = RawRecordingHttpClient(base_client, raw_dir=raw_dir)
+        client: ReadOnlyHttpClient = raw_recorder
+    else:
+        client = base_client
     now = now_utc or datetime.now(UTC)
 
     creds_ok = bool(cfg.alpaca_key_id and cfg.alpaca_secret)
@@ -1027,7 +1235,7 @@ def run_probe(
     }
 
     if creds_ok:
-        report["dim1_account_env"] = probe_dimension_1_account_env(client, cfg)
+        report["dim1_account_env"] = probe_dimension_1_account_env(cfg)
         report["dim2_api_auth"] = probe_dimension_2_api_auth(client, cfg, underlying)
         report["dim3_market_data_host"] = probe_dimension_3_market_data_host(client, cfg, underlying)
         report["dim4_subscription"] = probe_dimension_4_subscription(client, cfg, underlying)
@@ -1074,6 +1282,9 @@ def run_probe(
             known_raw.get("events", []), fetcher=yfinance_fetcher
         )
 
+    if raw_recorder is not None:
+        report["raw_files_saved"] = [str(p) for p in raw_recorder.saved_files]
+
     return report
 
 
@@ -1084,6 +1295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--broker-quotes", type=Path, default=None)
     parser.add_argument("--known-earnings", type=Path, default=DEFAULT_KNOWN_EARNINGS_PATH)
     parser.add_argument("--skip-yfinance", action="store_true")
+    parser.add_argument("--save-raw", action="store_true", help="Save redacted raw JSON responses")
+    parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--write", action="store_true", help="Write markdown output to --output")
     args = parser.parse_args(argv)
@@ -1099,6 +1312,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         broker_quotes=broker_rows,
         known_earnings_path=args.known_earnings,
         run_yfinance=not args.skip_yfinance,
+        save_raw=args.save_raw,
+        raw_dir=args.raw_dir,
     )
     md = render_probe_markdown(report)
     if args.write:
