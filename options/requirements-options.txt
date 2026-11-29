@@ -2,3 +2,4 @@
 pytest>=8.0.0
 pandas>=2.0.0
 yfinance>=0.2.40
+certifi>=2024.2.2

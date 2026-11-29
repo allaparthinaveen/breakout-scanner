@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -76,8 +77,21 @@ class ReadOnlyHttpClient(Protocol):
         ...
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Use certifi CA bundle when installed (fixes macOS Python.org default SSL store)."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
 class UrllibReadOnlyClient:
     """Stdlib read-only GET client (no POST/PUT/DELETE methods by design)."""
+
+    def __init__(self) -> None:
+        self._ssl_context = _build_ssl_context()
 
     def get(
         self,
@@ -99,7 +113,9 @@ class UrllibReadOnlyClient:
 
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            with urllib.request.urlopen(
+                req, timeout=timeout_sec, context=self._ssl_context
+            ) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 elapsed = (time.monotonic() - t0) * 1000.0
@@ -864,8 +880,9 @@ def render_probe_markdown(report: Mapping[str, Any]) -> str:
             ]
         )
         for feed_name, fdata in d4["feeds"].items():
+            snip = "OK" if fdata["http_status"] == 200 else (fdata["response_snippet"] or "NONE")
             lines.append(
-                f"- Feed `{feed_name}`: HTTP `{fdata['http_status']}`, contracts `{fdata['contracts_returned']}`, error `{fdata['error'] or 'None'}`, snippet `{fdata['response_snippet'] or 'OK'}`"
+                f"- Feed `{feed_name}`: HTTP `{fdata['http_status']}`, contracts `{fdata['contracts_returned']}`, error `{fdata['error'] or 'None'}`, snippet `{snip}`"
             )
 
         lines.extend(["", "### 5. Feed Quality (Exact Field Presence)"])
