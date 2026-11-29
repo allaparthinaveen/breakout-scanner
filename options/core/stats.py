@@ -16,7 +16,7 @@ import math
 import random
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from options.core.data_quality import RejectionReason
@@ -77,6 +77,7 @@ class ExperimentMetrics:
     rejection_rate: float
     degraded_count: int
     rejected_counts_by_reason: dict[str, int]
+    burn_in_count: int = 0
 
     @property
     def is_interpretable(self) -> bool:
@@ -93,6 +94,7 @@ class ExperimentMetrics:
 
         return {
             "sample_size": n,
+            "burn_in_count": self.burn_in_count,
             "win_rate": format_metric_guarded(
                 self.win_rate, n=n, formatter=pct_u, min_interpretable_n=min_interpretable_n
             ),
@@ -165,6 +167,8 @@ class QualificationReport:
     scenario_expectancies: dict[FillScenario, float | None]
     degraded_metrics: ExperimentMetrics | None
     data_quality_limitation: str | None
+    burn_in_count: int = 0
+    forward_start_date: date | None = None
 
 
 def percentile(sorted_values: Sequence[float], q: float) -> float:
@@ -281,6 +285,7 @@ def compute_experiment_metrics(
     timestamps: Sequence[datetime] = (),
     rejected_reasons: Sequence[RejectionReason] = (),
     degraded_count: int = 0,
+    burn_in_count: int = 0,
     confidence: float = 0.90,
     one_sided_lower: bool = True,
     n_resamples: int = 2000,
@@ -318,6 +323,7 @@ def compute_experiment_metrics(
             rejection_rate=rejection_rate,
             degraded_count=degraded_count,
             rejected_counts_by_reason=dict(sorted(reason_counts.items())),
+            burn_in_count=burn_in_count,
         )
 
     sorted_r = sorted(returns)
@@ -365,6 +371,7 @@ def compute_experiment_metrics(
         rejection_rate=rejection_rate,
         degraded_count=degraded_count,
         rejected_counts_by_reason=dict(sorted(reason_counts.items())),
+        burn_in_count=burn_in_count,
     )
 
 
@@ -438,19 +445,35 @@ def evaluate_qualification(
     observations: Sequence[TradeObservation],
     *,
     extra_rejected_reasons: Sequence[RejectionReason] = (),
+    forward_start_date: date | None = None,
     min_events: int = 100,
     confidence: float = 0.90,
     n_resamples: int = 2000,
     seed: int = 42,
 ) -> QualificationReport:
-    """Apply pre-registered Plan v3 Section 6.3 & 6.5 qualification rules."""
+    """Apply pre-registered Plan v3 Section 6.3 & 6.5 qualification rules.
+
+    Any observation captured strictly before ``forward_start_date`` is excluded from
+    every qualification statistic and reported as ``burn_in_count`` only.
+    """
     assert_single_strategy_version(observations)
 
     usable: list[TradeObservation] = []
     degraded: list[TradeObservation] = []
     rejected_reasons: list[RejectionReason] = list(extra_rejected_reasons)
+    burn_in_count = 0
 
     for obs in observations:
+        if forward_start_date is not None:
+            obs_date = (
+                obs.timestamp.astimezone(timezone.utc).date()
+                if obs.timestamp.tzinfo is not None
+                else obs.timestamp.date()
+            )
+            if obs_date < forward_start_date:
+                burn_in_count += 1
+                continue
+
         if obs.quality_status in {DataQualityStatus.VERIFIED, DataQualityStatus.INDICATIVE}:
             usable.append(obs)
         elif obs.quality_status == DataQualityStatus.DEGRADED:
@@ -468,6 +491,7 @@ def evaluate_qualification(
         timestamps=usable_ts,
         rejected_reasons=rejected_reasons,
         degraded_count=len(degraded),
+        burn_in_count=burn_in_count,
         confidence=confidence,
         one_sided_lower=True,
         n_resamples=n_resamples,
@@ -517,6 +541,8 @@ def evaluate_qualification(
                 scenario_expectancies=scenario_expectancies,
                 degraded_metrics=degraded_metrics,
                 data_quality_limitation=limitation,
+                burn_in_count=burn_in_count,
+                forward_start_date=forward_start_date,
             )
         return QualificationReport(
             level=QualificationLevel.INSUFFICIENT_DATA,
@@ -527,6 +553,8 @@ def evaluate_qualification(
             scenario_expectancies=scenario_expectancies,
             degraded_metrics=degraded_metrics,
             data_quality_limitation=limitation,
+            burn_in_count=burn_in_count,
+            forward_start_date=forward_start_date,
         )
 
     fail_reasons: list[str] = []
@@ -550,6 +578,8 @@ def evaluate_qualification(
             scenario_expectancies=scenario_expectancies,
             degraded_metrics=degraded_metrics,
             data_quality_limitation=limitation,
+            burn_in_count=burn_in_count,
+            forward_start_date=forward_start_date,
         )
 
     if has_indicative:
@@ -560,6 +590,8 @@ def evaluate_qualification(
             scenario_expectancies=scenario_expectancies,
             degraded_metrics=degraded_metrics,
             data_quality_limitation=limitation,
+            burn_in_count=burn_in_count,
+            forward_start_date=forward_start_date,
         )
 
     return QualificationReport(
@@ -569,4 +601,6 @@ def evaluate_qualification(
         scenario_expectancies=scenario_expectancies,
         degraded_metrics=degraded_metrics,
         data_quality_limitation=None,
+        burn_in_count=burn_in_count,
+        forward_start_date=forward_start_date,
     )
