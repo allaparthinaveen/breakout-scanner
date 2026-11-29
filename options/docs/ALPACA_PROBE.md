@@ -86,7 +86,7 @@ Expected JSON format:
 [{"symbol": "AAPL260619C00200000", "broker_bid": 4.20, "broker_ask": 4.30}]
 ```
 
-## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports)
+## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports — historical, expected list not independent)
 
 - Total events: `35` | Date exact: `35` | Off by 1d: `0` | Missing/Error: `0`
 - Timing (BMO/AMC) exact: `34` | Unknown/ambiguous: `1` | Wrong: `0` | Fetch errors: `0`
@@ -128,3 +128,23 @@ Expected JSON format:
 | `AVAV` | `2025-06-24` | `AMC` | `2025-06-24` | `UNKNOWN` | `EXACT` | `UNKNOWN` |
 | `ACHR` | `2026-03-02` | `AMC` | `2026-03-02` | `AMC` | `EXACT` | `EXACT` |
 | `COHR` | `2025-08-13` | `AMC` | `2025-08-13` | `AMC` | `EXACT` | `EXACT` |
+
+---
+
+## P2.2 Live Market-Hours Probe Completion
+
+- **Run timestamp (US/Eastern):** `2026-11-29T10:54:11.212750-05:00`
+- **Inside US regular probe window (Mon–Fri 09:45–15:45 ET):** `False`
+- **One-command market-hours runner:**
+```bash
+venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes options/var/broker_quotes.json --run-burst
+```
+
+| P2.2 Item | Status | Evidence / Blocker |
+|---|---|---|
+| 1. AAPL ATM 5+DTE & ~30DTE raw dump | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T10:54:11.212750-05:00 |
+| 2. Broker quote comparison (10 contracts) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T10:54:11.212750-05:00; also supply options/var/broker_quotes.json with 10 live quotes |
+| 3. 40-name universe feed quality (RESEARCH ONLY) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T10:54:11.212750-05:00; universe pre-committed in options/research/universe_probe_40.json |
+| 4. Rate limit (throttled + 220-call burst + max batch) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T10:54:11.212750-05:00 |
+| 5. Upcoming 14d earnings CSV + IR spot-check | `BLOCKED` | CSV written to options/var/upcoming_earnings_14d.csv (5 events); awaiting user IR spot-check of 20 reports |
+| 6. Open interest availability (no trading host) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T10:54:11.212750-05:00 |

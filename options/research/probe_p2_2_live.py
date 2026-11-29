@@ -1,0 +1,966 @@
+"""P2.2 Live Market-Hours Probe Script (US regular hours 09:45-15:45 ET only).
+
+One-command runner:
+    venv/bin/python -m options.research.probe_p2_2_live --write
+
+Hard rules:
+- Strictly read-only GET requests to ``data.alpaca.markets`` ONLY. Never calls
+  any Alpaca trading host (R5 / v3.1 Extra Rule #3).
+- Never fabricates or simulates results: outside US regular hours (Mon-Fri
+  09:45-15:45 ET) or when user inputs (``broker_quotes.json`` / IR spot-check CSV)
+  are missing, marks affected items ``BLOCKED`` with exact instructions.
+- Uses P2.1 ``RateLimitedHttpClient`` (<=150 calls/min) and ``RawRecordingHttpClient``
+  (redacted raw JSON dumps into ``options/research/reports/raw/``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from options.core.flags import OptionsFlags, load_flags, verify_startup_safety
+from options.core.market_calendar import US_TZ, is_trading_day
+from options.core.rate_limiter import (
+    RateLimitedHttpClient,
+    SlidingWindowRateLimiter,
+    fetch_snapshots_batched,
+)
+from options.core.stats import percentile
+from options.core.types import EarningsTiming, Market
+from options.research.probe_alpaca import (
+    DEFAULT_OUTPUT_PATH,
+    DEFAULT_RAW_DIR,
+    PROD_DATA_HOST,
+    RawRecordingHttpClient,
+    ReadOnlyHttpClient,
+    UrllibReadOnlyClient,
+    _alpaca_headers,
+    _extract_snapshots_map,
+    _parse_numeric_field,
+    check_quote_trade_sanity,
+    classify_et_timestamp_timing,
+    inspect_snapshot_fields,
+)
+
+UTC = timezone.utc
+
+DEFAULT_UNIVERSE_40_PATH = Path("options/research/universe_probe_40.json")
+DEFAULT_BROKER_QUOTES_PATH = Path("options/var/broker_quotes.json")
+DEFAULT_UPCOMING_EARNINGS_CSV = Path("options/var/upcoming_earnings_14d.csv")
+
+US_PROBE_WINDOW_START = time(9, 45)
+US_PROBE_WINDOW_END = time(15, 45)
+
+
+def is_us_probe_window(now_et: datetime) -> bool:
+    """Return True iff ``now_et`` falls inside Mon-Fri regular hours 09:45-15:45 ET."""
+    if now_et.tzinfo is None:
+        raise ValueError("now_et must be timezone-aware")
+    et = now_et.astimezone(US_TZ)
+    if not is_trading_day(Market.US, et.date()):
+        return False
+    return US_PROBE_WINDOW_START <= et.time() <= US_PROBE_WINDOW_END
+
+
+def load_universe_40(path: Path = DEFAULT_UNIVERSE_40_PATH) -> dict[str, list[str]]:
+    """Load the pre-committed 40-name universe partitioned by market-cap bucket."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    buckets = {str(k): [str(t) for t in v] for k, v in raw["buckets"].items()}
+    return buckets
+
+
+def parse_occ_symbol(symbol: str) -> tuple[str, date, str, float] | None:
+    """Parse standard OCC option symbol -> (underlying, expiry, 'C'|'P', strike)."""
+    if len(symbol) < 16:
+        return None
+    tail = symbol[-15:]
+    underlying = symbol[:-15]
+    yy, mm, dd = tail[0:2], tail[2:4], tail[4:6]
+    right = tail[6]
+    strike_raw = tail[7:15]
+    if right not in {"C", "P"} or not (yy + mm + dd + strike_raw).isdigit():
+        return None
+    try:
+        exp = date(2000 + int(yy), int(mm), int(dd))
+    except ValueError:
+        return None
+    return underlying, exp, right, int(strike_raw) / 1000.0
+
+
+def select_atm_straddles(
+    snapshots: Mapping[str, Mapping[str, Any]],
+    *,
+    spot: float,
+    as_of_date: date,
+    min_dte_short: int = 5,
+    target_dte_long: int = 30,
+) -> dict[str, tuple[str, str] | None]:
+    """Select nearest 5+DTE ATM straddle and ~30DTE ATM straddle (call_sym, put_sym)."""
+    by_expiry: dict[date, dict[float, dict[str, str]]] = {}
+    for sym in snapshots:
+        parsed = parse_occ_symbol(sym)
+        if parsed is None:
+            continue
+        _, exp, right, strike = parsed
+        dte = (exp - as_of_date).days
+        if dte < min_dte_short:
+            continue
+        by_expiry.setdefault(exp, {}).setdefault(strike, {})[right] = sym
+
+    def _best_straddle_for_expiry(exp: date | None) -> tuple[str, str] | None:
+        if exp is None:
+            return None
+        strikes_map = by_expiry.get(exp, {})
+        paired = [
+            (abs(st - spot), st, legs["C"], legs["P"])
+            for st, legs in strikes_map.items()
+            if "C" in legs and "P" in legs
+        ]
+        if not paired:
+            return None
+        paired.sort(key=lambda x: (x[0], x[1]))
+        return paired[0][2], paired[0][3]
+
+    valid_expiries = sorted(
+        exp
+        for exp, sm in by_expiry.items()
+        if any("C" in legs and "P" in legs for legs in sm.values())
+    )
+    if not valid_expiries:
+        return {"5plus_dte": None, "30_dte": None}
+
+    short_exp = valid_expiries[0]
+    long_exp = min(valid_expiries, key=lambda e: (abs((e - as_of_date).days - target_dte_long), e))
+    return {
+        "5plus_dte": _best_straddle_for_expiry(short_exp),
+        "30_dte": _best_straddle_for_expiry(long_exp),
+    }
+
+
+def extract_raw_key_names(snapshots: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Record exact top-level, latestQuote, and greeks JSON key names observed."""
+    top_keys: set[str] = set()
+    quote_keys: set[str] = set()
+    greeks_keys: set[str] = set()
+    for snap in snapshots.values():
+        top_keys.update(str(k) for k in snap.keys())
+        lq = snap.get("latestQuote") or snap.get("latest_quote")
+        if isinstance(lq, Mapping):
+            quote_keys.update(str(k) for k in lq.keys())
+        gr = snap.get("greeks")
+        if isinstance(gr, Mapping):
+            greeks_keys.update(str(k) for k in gr.keys())
+    return {
+        "top_level_keys": sorted(top_keys),
+        "latest_quote_keys": sorted(quote_keys),
+        "greeks_keys": sorted(greeks_keys),
+    }
+
+
+def _fetch_latest_spot(
+    client: ReadOnlyHttpClient, flags: OptionsFlags, ticker: str
+) -> float | None:
+    resp = client.get(
+        f"{PROD_DATA_HOST}/v2/stocks/{ticker}/trades/latest",
+        headers=_alpaca_headers(flags),
+        params={"feed": "iex"},
+    )
+    if isinstance(resp.json_body, Mapping):
+        trade = resp.json_body.get("trade")
+        if isinstance(trade, Mapping):
+            p, _ = _parse_numeric_field(trade, ("p", "price"))
+            if p is not None and p > 0.0:
+                return p
+    return None
+
+
+def run_item1_aapl_atm_raw_dump(
+    client: ReadOnlyHttpClient,
+    flags: OptionsFlags,
+    *,
+    raw_dir: Path,
+    as_of_et: datetime,
+) -> dict[str, Any]:
+    """P2.2 Item 1 & Item 6: AAPL ATM 5+DTE and ~30DTE raw dump + exact key diagnostics."""
+    recorder = RawRecordingHttpClient(client, raw_dir=raw_dir)
+    spot = _fetch_latest_spot(recorder, flags, "AAPL")
+    if spot is None:
+        return {
+            "status": "FAIL",
+            "reason": "Could not fetch AAPL latest spot price from data.alpaca.markets",
+        }
+
+    # Fetch AAPL chain around ATM strikes (+/- 5%) and near expiries
+    lo_strike = f"{spot * 0.95:.2f}"
+    hi_strike = f"{spot * 1.05:.2f}"
+    exp_gte = (as_of_et.date() + timedelta(days=5)).isoformat()
+    exp_lte = (as_of_et.date() + timedelta(days=45)).isoformat()
+    resp = recorder.get(
+        f"{PROD_DATA_HOST}/v1beta1/options/snapshots/AAPL",
+        headers=_alpaca_headers(flags),
+        params={
+            "feed": "indicative",
+            "strike_price_gte": lo_strike,
+            "strike_price_lte": hi_strike,
+            "expiration_date_gte": exp_gte,
+            "expiration_date_lte": exp_lte,
+            "limit": "200",
+        },
+    )
+    snaps = _extract_snapshots_map(resp.json_body)
+    selected = select_atm_straddles(snaps, spot=spot, as_of_date=as_of_et.date())
+    chosen_syms: list[str] = []
+    for pair in selected.values():
+        if pair is not None:
+            chosen_syms.extend(pair)
+    chosen_syms = list(dict.fromkeys(chosen_syms))
+    chosen_snaps = {s: snaps[s] for s in chosen_syms if s in snaps}
+
+    inv = inspect_snapshot_fields(chosen_snaps)
+    key_names = extract_raw_key_names(chosen_snaps)
+    sanity = check_quote_trade_sanity(chosen_snaps)
+
+    oi_diag = inv["field_diagnostics"]["open_interest"]
+    oi_absent = oi_diag["PRESENT"] == 0
+
+    return {
+        "status": "PASS" if len(chosen_snaps) >= 2 else "FAIL",
+        "spot": spot,
+        "selected_straddles": selected,
+        "contracts_inspected": len(chosen_snaps),
+        "raw_files_saved": [str(p) for p in recorder.saved_files],
+        "exact_key_names": key_names,
+        "field_counts": inv["field_counts"],
+        "field_diagnostics": inv["field_diagnostics"],
+        "quote_trade_sanity": sanity,
+        "open_interest_status": (
+            "BLOCKED_NO_OI_IN_SNAPSHOTS (trading host NOT called per R5; ask user)"
+            if oi_absent
+            else "PASS"
+        ),
+    }
+
+
+def _default_tick_size(mid_price: float) -> float:
+    return 0.01 if mid_price < 3.0 else 0.05
+
+
+def evaluate_broker_quotes_p2_2(
+    broker_rows: Sequence[Mapping[str, Any]],
+    indicative_quotes: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """P2.2 Item 2: bid/ask/mid/spread% diffs, median spread ratio, and >1-tick outside share."""
+    details: list[dict[str, Any]] = []
+    ratios: list[float] = []
+    outside_gt_1_tick = 0
+    matched = 0
+
+    for row in broker_rows:
+        sym = str(row["symbol"])
+        b_bid = float(row["broker_bid"])
+        b_ask = float(row["broker_ask"])
+        b_ts = str(row.get("broker_ts_et", ""))
+        b_mid = (b_bid + b_ask) / 2.0
+        b_spread = b_ask - b_bid
+        b_spread_pct = (b_spread / b_mid) if b_mid > 0 else None
+        tick = float(row["tick_size"]) if row.get("tick_size") is not None else _default_tick_size(b_mid)
+
+        ind = indicative_quotes.get(sym, {})
+        i_bid = float(ind["bid"]) if ind.get("bid") is not None else None
+        i_ask = float(ind["ask"]) if ind.get("ask") is not None else None
+
+        if i_bid is None or i_ask is None:
+            details.append(
+                {
+                    "symbol": sym,
+                    "broker_ts_et": b_ts,
+                    "matched": False,
+                    "bid_diff": None,
+                    "ask_diff": None,
+                    "mid_diff": None,
+                    "spread_pct_diff": None,
+                    "spread_ratio": None,
+                    "outside_by_gt_1_tick": None,
+                }
+            )
+            continue
+
+        matched += 1
+        i_mid = (i_bid + i_ask) / 2.0
+        i_spread = i_ask - i_bid
+        i_spread_pct = (i_spread / i_mid) if i_mid > 0 else None
+        bid_diff = i_bid - b_bid
+        ask_diff = i_ask - b_ask
+        mid_diff = i_mid - b_mid
+        sp_pct_diff = (
+            (i_spread_pct - b_spread_pct)
+            if (i_spread_pct is not None and b_spread_pct is not None)
+            else None
+        )
+        ratio = (i_spread / b_spread) if b_spread > 0 else None
+        if ratio is not None:
+            ratios.append(ratio)
+
+        # Indicative quote strictly outside broker quote by > 1 tick on either side
+        # (indicative bid lower than broker bid - tick, OR indicative ask higher than broker ask + tick,
+        # OR absolute deviation > tick on either side)
+        outside = (abs(bid_diff) > tick + 1e-9) or (abs(ask_diff) > tick + 1e-9)
+        if outside:
+            outside_gt_1_tick += 1
+
+        details.append(
+            {
+                "symbol": sym,
+                "broker_ts_et": b_ts,
+                "matched": True,
+                "bid_diff": bid_diff,
+                "ask_diff": ask_diff,
+                "mid_diff": mid_diff,
+                "spread_pct_diff": sp_pct_diff,
+                "spread_ratio": ratio,
+                "tick_size": tick,
+                "outside_by_gt_1_tick": outside,
+            }
+        )
+
+    ratios.sort()
+    return {
+        "status": "PASS" if matched == len(broker_rows) and matched > 0 else "FAIL",
+        "contracts_supplied": len(broker_rows),
+        "matched_indicative": matched,
+        "median_spread_ratio": percentile(ratios, 0.50) if ratios else None,
+        "share_outside_by_gt_1_tick": (outside_gt_1_tick / matched) if matched > 0 else None,
+        "rows": details,
+    }
+
+
+def summarize_universe_40_snapshots(
+    *,
+    buckets: Mapping[str, Sequence[str]],
+    selected_snapshots_by_ticker: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    as_of_utc: datetime,
+) -> dict[str, Any]:
+    """P2.2 Item 3: compute presence rates, spread% distribution, quote age, and <=6% share by bucket.
+
+    Labelled strictly RESEARCH ONLY (not pass/fail).
+    """
+    bucket_reports: dict[str, Any] = {}
+    all_snaps: dict[str, Mapping[str, Any]] = {}
+    all_spreads: list[float] = []
+    all_ages: list[float] = []
+
+    for bucket_name, tickers in buckets.items():
+        b_snaps: dict[str, Mapping[str, Any]] = {}
+        b_spreads: list[float] = []
+        b_ages: list[float] = []
+        le_6pct = 0
+
+        for ticker in tickers:
+            t_snaps = selected_snapshots_by_ticker.get(ticker, {})
+            for sym, snap in t_snaps.items():
+                b_snaps[sym] = snap
+                all_snaps[sym] = snap
+                lq = snap.get("latestQuote") or snap.get("latest_quote") or {}
+                if not isinstance(lq, Mapping):
+                    continue
+                bid, _ = _parse_numeric_field(lq, ("bp", "bid_price"))
+                ask, _ = _parse_numeric_field(lq, ("ap", "ask_price"))
+                if bid is not None and ask is not None and bid > 0.0 and ask > bid:
+                    mid = (bid + ask) / 2.0
+                    sp_pct = (ask - bid) / mid
+                    b_spreads.append(sp_pct)
+                    all_spreads.append(sp_pct)
+                    if sp_pct <= 0.06:
+                        le_6pct += 1
+                ts_raw = lq.get("t", lq.get("timestamp"))
+                if ts_raw:
+                    dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).astimezone(UTC)
+                    age = max(0.0, (as_of_utc - dt).total_seconds())
+                    b_ages.append(age)
+                    all_ages.append(age)
+
+        inv = inspect_snapshot_fields(b_snaps)
+        n = inv["contracts_returned"]
+        b_spreads.sort()
+        b_ages.sort()
+        bucket_reports[bucket_name] = {
+            "tickers_in_bucket": len(tickers),
+            "contracts_collected": n,
+            "field_counts": inv["field_counts"],
+            "field_diagnostics": inv["field_diagnostics"],
+            "spread_pct_p50": percentile(b_spreads, 0.50) if b_spreads else None,
+            "spread_pct_p75": percentile(b_spreads, 0.75) if b_spreads else None,
+            "spread_pct_p90": percentile(b_spreads, 0.90) if b_spreads else None,
+            "quote_age_sec_p50": percentile(b_ages, 0.50) if b_ages else None,
+            "quote_age_sec_p90": percentile(b_ages, 0.90) if b_ages else None,
+            "share_spread_le_6pct": (le_6pct / len(b_spreads)) if b_spreads else None,
+        }
+
+    overall_inv = inspect_snapshot_fields(all_snaps)
+    all_spreads.sort()
+    all_ages.sort()
+    return {
+        "label": "RESEARCH ONLY — NOT PASS/FAIL",
+        "contracts_total": overall_inv["contracts_returned"],
+        "overall_field_counts": overall_inv["field_counts"],
+        "overall_field_diagnostics": overall_inv["field_diagnostics"],
+        "overall_spread_pct_p50": percentile(all_spreads, 0.50) if all_spreads else None,
+        "overall_quote_age_sec_p50": percentile(all_ages, 0.50) if all_ages else None,
+        "buckets": bucket_reports,
+    }
+
+
+def probe_max_symbols_per_snapshot_call(
+    client: ReadOnlyHttpClient,
+    flags: OptionsFlags,
+    candidate_symbols: Sequence[str],
+    *,
+    sizes_to_try: Sequence[int] = (10, 25, 50, 100, 150, 200),
+) -> dict[str, Any]:
+    """Find actual maximum symbols accepted per GET /v1beta1/options/snapshots call."""
+    results: list[dict[str, Any]] = []
+    max_ok = 0
+    for sz in sizes_to_try:
+        if len(candidate_symbols) < sz:
+            continue
+        batch = list(candidate_symbols[:sz])
+        resp = client.get(
+            f"{PROD_DATA_HOST}/v1beta1/options/snapshots",
+            headers=_alpaca_headers(flags),
+            params={"symbols": ",".join(batch), "feed": "indicative"},
+        )
+        snaps = _extract_snapshots_map(resp.json_body)
+        results.append(
+            {
+                "requested": sz,
+                "http_status": resp.status,
+                "returned": len(snaps),
+                "error": resp.error,
+            }
+        )
+        if resp.status == 200:
+            max_ok = sz
+        else:
+            break
+    return {"max_symbols_http_200": max_ok, "trials": results}
+
+
+def run_item4_rate_limit_probe(
+    raw_client: ReadOnlyHttpClient,
+    flags: OptionsFlags,
+    *,
+    candidate_symbols: Sequence[str],
+    run_unthrottled_burst: bool = False,
+    burst_cap: int = 220,
+) -> dict[str, Any]:
+    """P2.2 Item 4: throttled test + optional deliberate unthrottled 220-call burst + batch size limit."""
+    headers = _alpaca_headers(flags)
+    throttled = RateLimitedHttpClient(raw_client, limiter=SlidingWindowRateLimiter(max_calls_per_minute=150))
+    throttled_statuses: dict[str, int] = {}
+    sample_headers: dict[str, str | None] = {}
+    for i in range(10):
+        resp = throttled.get(
+            f"{PROD_DATA_HOST}/v1beta1/options/snapshots/AAPL",
+            headers=headers,
+            params={"feed": "indicative", "limit": "1"},
+        )
+        k = str(resp.status)
+        throttled_statuses[k] = throttled_statuses.get(k, 0) + 1
+        if i == 0:
+            sample_headers = {
+                "x-ratelimit-limit": resp.headers.get("x-ratelimit-limit"),
+                "x-ratelimit-remaining": resp.headers.get("x-ratelimit-remaining"),
+                "x-ratelimit-reset": resp.headers.get("x-ratelimit-reset"),
+            }
+
+    batch_probe = probe_max_symbols_per_snapshot_call(throttled, flags, candidate_symbols)
+
+    burst_report: dict[str, Any] = {"status": "SKIPPED (pass --run-burst to execute 220-call 429 burst)"}
+    if run_unthrottled_burst:
+        first_429_at: int | None = None
+        retry_after_hdr: str | None = None
+        statuses: dict[str, int] = {}
+        for idx in range(1, burst_cap + 1):
+            resp = raw_client.get(
+                f"{PROD_DATA_HOST}/v1beta1/options/snapshots/AAPL",
+                headers=headers,
+                params={"feed": "indicative", "limit": "1"},
+            )
+            k = str(resp.status)
+            statuses[k] = statuses.get(k, 0) + 1
+            if resp.status == 429:
+                first_429_at = idx
+                retry_after_hdr = resp.headers.get("retry-after")
+                # Verify recovery through P2.1 RateLimitedHttpClient
+                rec = throttled.get(
+                    f"{PROD_DATA_HOST}/v1beta1/options/snapshots/AAPL",
+                    headers=headers,
+                    params={"feed": "indicative", "limit": "1"},
+                )
+                burst_report = {
+                    "status": "PASS" if rec.status == 200 else "FAIL",
+                    "calls_sent": idx,
+                    "status_counts": statuses,
+                    "first_429_at_call": first_429_at,
+                    "retry_after_header": retry_after_hdr,
+                    "recovery_http_status": rec.status,
+                }
+                break
+        else:
+            burst_report = {
+                "status": "NO_429_OBSERVED",
+                "calls_sent": burst_cap,
+                "status_counts": statuses,
+                "first_429_at_call": None,
+            }
+
+    return {
+        "status": "PASS" if throttled_statuses.get("200", 0) == 10 else "FAIL",
+        "throttled_10_calls": {"statuses": throttled_statuses, "headers": sample_headers},
+        "max_symbols_per_snapshot_call": batch_probe,
+        "unthrottled_burst": burst_report,
+    }
+
+
+def _default_upcoming_earnings_fetcher(ticker: str) -> list[dict[str, Any]]:
+    import yfinance as yf  # local import
+
+    t = yf.Ticker(ticker)
+    df = t.get_earnings_dates(limit=6)
+    if df is None or getattr(df, "empty", True):
+        return []
+    rows: list[dict[str, Any]] = []
+    for idx in df.index:
+        dt = idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx
+        if not isinstance(dt, datetime):
+            continue
+        et_date = dt.astimezone(US_TZ).date() if dt.tzinfo is not None else dt.date()
+        rows.append(
+            {
+                "earnings_date": et_date,
+                "timing": classify_et_timestamp_timing(dt),
+                "source": "yfinance",
+                "confirmed_or_estimated": "not_exposed",
+            }
+        )
+    return rows
+
+
+def run_item5_upcoming_earnings_csv(
+    buckets: Mapping[str, Sequence[str]],
+    *,
+    as_of_date: date,
+    horizon_days: int = 14,
+    out_csv: Path = DEFAULT_UPCOMING_EARNINGS_CSV,
+    fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """P2.2 Item 5: pull upcoming 14-day earnings for the 40 names and write CSV for IR spot-check."""
+    fn = fetcher or _default_upcoming_earnings_fetcher
+    end_date = as_of_date + timedelta(days=horizon_days)
+    fetched_utc = datetime.now(UTC).isoformat()
+
+    rows: list[dict[str, str]] = []
+    errors = 0
+    for bucket, tickers in buckets.items():
+        for ticker in tickers:
+            try:
+                events = list(fn(ticker))
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                rows.append(
+                    {
+                        "ticker": ticker,
+                        "bucket": bucket,
+                        "earnings_date": "",
+                        "timing": EarningsTiming.UNKNOWN.value,
+                        "source": "yfinance",
+                        "confirmed_or_estimated": f"ERROR:{type(exc).__name__}",
+                        "fetched_ts_utc": fetched_utc,
+                        "ir_verified_date": "",
+                        "ir_verified_timing": "",
+                    }
+                )
+                continue
+            for ev in events:
+                ed = ev.get("earnings_date")
+                if isinstance(ed, date) and as_of_date <= ed <= end_date:
+                    tm = ev.get("timing", EarningsTiming.UNKNOWN)
+                    tm_val = tm.value if isinstance(tm, EarningsTiming) else str(tm)
+                    rows.append(
+                        {
+                            "ticker": ticker,
+                            "bucket": bucket,
+                            "earnings_date": ed.isoformat(),
+                            "timing": tm_val,
+                            "source": str(ev.get("source", "yfinance")),
+                            "confirmed_or_estimated": str(
+                                ev.get("confirmed_or_estimated", "not_exposed")
+                            ),
+                            "fetched_ts_utc": fetched_utc,
+                            "ir_verified_date": "",
+                            "ir_verified_timing": "",
+                        }
+                    )
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "ticker",
+        "bucket",
+        "earnings_date",
+        "timing",
+        "source",
+        "confirmed_or_estimated",
+        "fetched_ts_utc",
+        "ir_verified_date",
+        "ir_verified_timing",
+    ]
+    with out_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return {
+        "csv_path": str(out_csv),
+        "window_start": as_of_date.isoformat(),
+        "window_end": end_date.isoformat(),
+        "upcoming_events_found": len(rows) - errors,
+        "fetch_errors": errors,
+    }
+
+
+def evaluate_earnings_spot_check(spot_check_csv: Path) -> dict[str, Any]:
+    """Compute date & timing match rates separately and by bucket after user IR spot-check."""
+    if not spot_check_csv.is_file():
+        return {"status": "BLOCKED", "reason": f"Spot-check CSV not found: {spot_check_csv}"}
+
+    by_bucket: dict[str, dict[str, int]] = {}
+    checked = 0
+    date_exact = 0
+    timing_exact = 0
+
+    with spot_check_csv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            ir_d = (row.get("ir_verified_date") or "").strip()
+            ir_t = (row.get("ir_verified_timing") or "").strip().upper()
+            if not ir_d:
+                continue
+            bucket = (row.get("bucket") or "unknown").strip()
+            b = by_bucket.setdefault(
+                bucket, {"checked": 0, "date_exact": 0, "timing_exact": 0}
+            )
+            checked += 1
+            b["checked"] += 1
+            if (row.get("earnings_date") or "").strip() == ir_d:
+                date_exact += 1
+                b["date_exact"] += 1
+            if ir_t and (row.get("timing") or "").strip().upper() == ir_t:
+                timing_exact += 1
+                b["timing_exact"] += 1
+
+    if checked == 0:
+        return {
+            "status": "BLOCKED",
+            "reason": "No rows have ir_verified_date filled yet (user needs to spot-check 20 against IR pages).",
+        }
+
+    return {
+        "status": "PASS",
+        "checked_rows": checked,
+        "date_match_rate": date_exact / checked,
+        "timing_match_rate": timing_exact / checked,
+        "by_bucket": {
+            bk: {
+                "checked": v["checked"],
+                "date_match_rate": v["date_exact"] / v["checked"],
+                "timing_match_rate": v["timing_exact"] / v["checked"],
+            }
+            for bk, v in sorted(by_bucket.items())
+        },
+    }
+
+
+def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
+    """Render P2.2 live market-hours probe section with explicit PASS/FAIL/BLOCKED matrix."""
+    lines: list[str] = [
+        "---",
+        "",
+        "## P2.2 Live Market-Hours Probe Completion",
+        "",
+        f"- **Run timestamp (US/Eastern):** `{report['run_ts_et']}`",
+        f"- **Inside US regular probe window (Mon–Fri 09:45–15:45 ET):** `{report['in_market_hours']}`",
+        "- **One-command market-hours runner:**",
+        "```bash",
+        "venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes options/var/broker_quotes.json --run-burst",
+        "```",
+        "",
+        "| P2.2 Item | Status | Evidence / Blocker |",
+        "|---|---|---|",
+    ]
+    for item in report["status_matrix"]:
+        ev = str(item["evidence"]).replace("|", "/")
+        lines.append(f"| {item['item']} | `{item['status']}` | {ev} |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_p2_2_probe(
+    *,
+    flags: OptionsFlags | None = None,
+    http_client: ReadOnlyHttpClient | None = None,
+    earnings_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+    universe_path: Path = DEFAULT_UNIVERSE_40_PATH,
+    broker_quotes_path: Path = DEFAULT_BROKER_QUOTES_PATH,
+    upcoming_csv_path: Path = DEFAULT_UPCOMING_EARNINGS_CSV,
+    spot_check_csv_path: Path | None = None,
+    raw_dir: Path = DEFAULT_RAW_DIR,
+    run_burst: bool = False,
+    allow_off_hours: bool = False,
+    now_et: datetime | None = None,
+) -> dict[str, Any]:
+    """Execute P2.2 live market-hours probe (strictly data host only, never fabricates)."""
+    cfg = flags or load_flags()
+    verify_startup_safety(cfg)
+    et_now = (now_et or datetime.now(US_TZ)).astimezone(US_TZ)
+    in_hours = is_us_probe_window(et_now)
+    buckets = load_universe_40(universe_path)
+
+    matrix: list[dict[str, str]] = []
+    details: dict[str, Any] = {}
+
+    can_run_live = (in_hours or allow_off_hours) and bool(cfg.alpaca_key_id and cfg.alpaca_secret)
+    block_reason = (
+        f"Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et={et_now.isoformat()}"
+        if not (in_hours or allow_off_hours)
+        else "Missing OPTIONS_ALPACA_KEY_ID / OPTIONS_ALPACA_SECRET"
+    )
+
+    if not can_run_live:
+        matrix.extend(
+            [
+                {"item": "1. AAPL ATM 5+DTE & ~30DTE raw dump", "status": "BLOCKED", "evidence": block_reason},
+                {
+                    "item": "2. Broker quote comparison (10 contracts)",
+                    "status": "BLOCKED",
+                    "evidence": f"{block_reason}; also supply {broker_quotes_path} with 10 live quotes",
+                },
+                {
+                    "item": "3. 40-name universe feed quality (RESEARCH ONLY)",
+                    "status": "BLOCKED",
+                    "evidence": f"{block_reason}; universe pre-committed in {universe_path}",
+                },
+                {"item": "4. Rate limit (throttled + 220-call burst + max batch)", "status": "BLOCKED", "evidence": block_reason},
+                {"item": "6. Open interest availability (no trading host)", "status": "BLOCKED", "evidence": block_reason},
+            ]
+        )
+    else:
+        raw_client = http_client or UrllibReadOnlyClient()
+        throttled = RateLimitedHttpClient(
+            raw_client, limiter=SlidingWindowRateLimiter(max_calls_per_minute=150)
+        )
+
+        # Item 1 & Item 6
+        item1 = run_item1_aapl_atm_raw_dump(throttled, cfg, raw_dir=raw_dir, as_of_et=et_now)
+        details["item1_aapl_atm"] = item1
+        matrix.append(
+            {
+                "item": "1. AAPL ATM 5+DTE & ~30DTE raw dump",
+                "status": item1["status"],
+                "evidence": f"contracts={item1.get('contracts_inspected')}, keys={item1.get('exact_key_names')}, diag={item1.get('field_diagnostics')}",
+            }
+        )
+        oi_st = "PASS" if item1.get("open_interest_status") == "PASS" else "BLOCKED"
+        matrix.append(
+            {
+                "item": "6. Open interest availability (no trading host)",
+                "status": oi_st,
+                "evidence": str(item1.get("open_interest_status")),
+            }
+        )
+
+        # Item 2: Broker comparison
+        if not broker_quotes_path.is_file():
+            matrix.append(
+                {
+                    "item": "2. Broker quote comparison (10 contracts)",
+                    "status": "BLOCKED",
+                    "evidence": f"Missing {broker_quotes_path}; user must supply 10 same-minute broker quotes",
+                }
+            )
+        else:
+            b_rows = json.loads(broker_quotes_path.read_text(encoding="utf-8"))
+            syms = [str(r["symbol"]) for r in b_rows]
+            resp = throttled.get(
+                f"{PROD_DATA_HOST}/v1beta1/options/quotes/latest",
+                headers=_alpaca_headers(cfg),
+                params={"symbols": ",".join(syms), "feed": "indicative"},
+            )
+            ind_map: dict[str, dict[str, Any]] = {}
+            if isinstance(resp.json_body, Mapping) and isinstance(resp.json_body.get("quotes"), Mapping):
+                for s, q in resp.json_body["quotes"].items():
+                    if isinstance(q, Mapping):
+                        ind_map[str(s)] = {
+                            "bid": q.get("bp", q.get("bid_price")),
+                            "ask": q.get("ap", q.get("ask_price")),
+                        }
+            item2 = evaluate_broker_quotes_p2_2(b_rows, ind_map)
+            details["item2_broker"] = item2
+            matrix.append(
+                {
+                    "item": "2. Broker quote comparison (10 contracts)",
+                    "status": item2["status"],
+                    "evidence": f"matched={item2['matched_indicative']}/{item2['contracts_supplied']}, median_spread_ratio={item2['median_spread_ratio']}, outside_gt_1_tick={item2['share_outside_by_gt_1_tick']}",
+                }
+            )
+
+        # Item 3: 40-name universe feed quality
+        selected_by_ticker: dict[str, dict[str, Mapping[str, Any]]] = {}
+        all_selected_syms: list[str] = []
+        for tickers in buckets.values():
+            for ticker in tickers:
+                sp = _fetch_latest_spot(throttled, cfg, ticker)
+                if sp is None:
+                    continue
+                r = throttled.get(
+                    f"{PROD_DATA_HOST}/v1beta1/options/snapshots/{ticker}",
+                    headers=_alpaca_headers(cfg),
+                    params={
+                        "feed": "indicative",
+                        "strike_price_gte": f"{sp * 0.94:.2f}",
+                        "strike_price_lte": f"{sp * 1.06:.2f}",
+                        "expiration_date_gte": (et_now.date() + timedelta(days=5)).isoformat(),
+                        "expiration_date_lte": (et_now.date() + timedelta(days=45)).isoformat(),
+                        "limit": "100",
+                    },
+                )
+                snaps = _extract_snapshots_map(r.json_body)
+                sel = select_atm_straddles(snaps, spot=sp, as_of_date=et_now.date())
+                chosen = {}
+                for pair in sel.values():
+                    if pair:
+                        for sym in pair:
+                            if sym in snaps:
+                                chosen[sym] = snaps[sym]
+                                all_selected_syms.append(sym)
+                selected_by_ticker[ticker] = chosen
+        item3 = summarize_universe_40_snapshots(
+            buckets=buckets,
+            selected_snapshots_by_ticker=selected_by_ticker,
+            as_of_utc=et_now.astimezone(UTC),
+        )
+        details["item3_universe_40"] = item3
+        matrix.append(
+            {
+                "item": "3. 40-name universe feed quality (RESEARCH ONLY)",
+                "status": "PASS" if item3["contracts_total"] > 0 else "FAIL",
+                "evidence": f"contracts={item3['contracts_total']}, spread_p50={item3['overall_spread_pct_p50']}, diag={item3['overall_field_diagnostics']}",
+            }
+        )
+
+        # Item 4: Rate limit + max symbols per call
+        item4 = run_item4_rate_limit_probe(
+            raw_client,
+            cfg,
+            candidate_symbols=list(dict.fromkeys(all_selected_syms)),
+            run_unthrottled_burst=run_burst,
+        )
+        details["item4_rate_limit"] = item4
+        matrix.append(
+            {
+                "item": "4. Rate limit (throttled + 220-call burst + max batch)",
+                "status": item4["status"],
+                "evidence": f"max_symbols={item4['max_symbols_per_snapshot_call']['max_symbols_http_200']}, burst={item4['unthrottled_burst']}",
+            }
+        )
+
+    # Item 5: Upcoming 14-day earnings CSV (can run off-hours; spot-check requires user IR verification)
+    if earnings_fetcher is not None or not allow_off_hours:
+        item5_csv = run_item5_upcoming_earnings_csv(
+            buckets,
+            as_of_date=et_now.date(),
+            out_csv=upcoming_csv_path,
+            fetcher=earnings_fetcher,
+        )
+        details["item5_upcoming_csv"] = item5_csv
+        spot_res = (
+            evaluate_earnings_spot_check(spot_check_csv_path)
+            if spot_check_csv_path is not None
+            else {"status": "BLOCKED", "reason": f"CSV written to {item5_csv['csv_path']} ({item5_csv['upcoming_events_found']} events); awaiting user IR spot-check of 20 reports"}
+        )
+        details["item5_spot_check"] = spot_res
+        matrix.append(
+            {
+                "item": "5. Upcoming 14d earnings CSV + IR spot-check",
+                "status": spot_res["status"],
+                "evidence": str(spot_res.get("reason") or f"checked={spot_res.get('checked_rows')}, date_match={spot_res.get('date_match_rate')}, timing_match={spot_res.get('timing_match_rate')}"),
+            }
+        )
+
+    # Keep matrix ordered 1..6
+    matrix.sort(key=lambda r: r["item"])
+    return {
+        "run_ts_et": et_now.isoformat(),
+        "in_market_hours": in_hours,
+        "status_matrix": matrix,
+        "details": details,
+    }
+
+
+def update_probe_doc_with_p2_2(doc_path: Path, p2_2_markdown: str) -> None:
+    """Relabel old Section 10 as historical/non-independent and append/replace P2.2 section."""
+    text = doc_path.read_text(encoding="utf-8")
+    old_sec10 = "## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports)"
+    new_sec10 = "## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports — historical, expected list not independent)"
+    if old_sec10 in text:
+        text = text.replace(old_sec10, new_sec10, 1)
+
+    marker = "## P2.2 Live Market-Hours Probe Completion"
+    if marker in text:
+        idx = text.index(marker)
+        prefix = text[:idx].rstrip()
+        if prefix.endswith("---"):
+            prefix = prefix[:-3].rstrip()
+        text = prefix + "\n\n" + p2_2_markdown
+    else:
+        text = text.rstrip() + "\n\n" + p2_2_markdown
+    doc_path.write_text(text, encoding="utf-8")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="P2.2 US Market-Hours Live Probe")
+    parser.add_argument("--universe", type=Path, default=DEFAULT_UNIVERSE_40_PATH)
+    parser.add_argument("--broker-quotes", type=Path, default=DEFAULT_BROKER_QUOTES_PATH)
+    parser.add_argument("--upcoming-csv", type=Path, default=DEFAULT_UPCOMING_EARNINGS_CSV)
+    parser.add_argument("--spot-check-csv", type=Path, default=None)
+    parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
+    parser.add_argument("--run-burst", action="store_true")
+    parser.add_argument("--allow-off-hours", action="store_true")
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
+    parser.add_argument("--write", action="store_true")
+    args = parser.parse_args(argv)
+
+    report = run_p2_2_probe(
+        universe_path=args.universe,
+        broker_quotes_path=args.broker_quotes,
+        upcoming_csv_path=args.upcoming_csv,
+        spot_check_csv_path=args.spot_check_csv,
+        raw_dir=args.raw_dir,
+        run_burst=args.run_burst,
+        allow_off_hours=args.allow_off_hours,
+    )
+    section_md = render_p2_2_markdown_section(report)
+    if args.write:
+        update_probe_doc_with_p2_2(args.output, section_md)
+        print(f"Updated {args.output} with P2.2 status matrix (in_market_hours={report['in_market_hours']})")
+    else:
+        print(section_md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

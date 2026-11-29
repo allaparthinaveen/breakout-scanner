@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "purpose": "Fixed 40-name US optionable equity universe committed BEFORE running P2.2 feed-quality and earnings probes (15 mega-cap, 15 mid-cap, 10 small-cap; not selected from backtest results).",
+  "committed_before_run": true,
+  "buckets": {
+    "mega_cap": [
+      "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL",
+      "META", "JPM", "UNH", "JNJ", "XOM",
+      "PG", "HD", "WMT", "MA", "BAC"
+    ],
+    "mid_cap": [
+      "DPZ", "ULTA", "DKS", "RIVN", "W",
+      "Z", "ETSY", "ROKU", "BILL", "FIVE",
+      "RH", "CROX", "CHWY", "GME", "BBY"
+    ],
+    "small_cap": [
+      "ACHR", "SOUN", "JOBY", "UPST", "LMND",
+      "ENVX", "PLUG", "CLSK", "MARA", "RUN"
+    ]
+  }
+}
