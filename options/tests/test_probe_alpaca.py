@@ -165,12 +165,12 @@ def test_five_dimensions_and_report_render_with_fixtures() -> None:
     assert bc["matched_indicative"] == 2
     assert bc["mean_spread_ratio"] == pytest.approx(2.0)
 
-    # yfinance benchmark counts
+    # yfinance benchmark counts (20 mega-cap 2025 + 10 pre-2024 + 5 non-mega-cap = 35)
     yf = report["yfinance_earnings"]
-    assert yf["total_events"] == 20
+    assert yf["total_events"] == 35
     assert yf["date_exact"] == 3
-    assert yf["timing_exact"] == 2     # AAPL AMC + JPM BMO
-    assert yf["timing_unknown"] == 18  # MSFT midnight + 17 missing
+    assert yf["timing_exact"] == 2      # AAPL AMC + JPM BMO
+    assert yf["timing_unknown"] == 33   # MSFT midnight + 32 missing
 
     md = render_probe_markdown(report)
     assert "1. Account Environment" in md
@@ -232,3 +232,14 @@ def test_inspect_snapshot_fields_handles_empty() -> None:
     inv = inspect_snapshot_fields({})
     assert inv["contracts_returned"] == 0
     assert all(v == 0 for v in inv["field_counts"].values())
+
+
+def test_known_earnings_benchmark_cohorts_and_provenance() -> None:
+    data = json.loads(KNOWN_EARNINGS_PATH.read_text(encoding="utf-8"))
+    events = data["events"]
+    assert len(events) == 35
+    pre_2024 = [e for e in events if e["expected_date"] < "2024-01-01"]
+    non_mega = [e for e in events if e.get("cohort") == "non_mega_cap"]
+    assert len(pre_2024) == 10
+    assert len(non_mega) == 5
+    assert all(bool(e.get("source")) for e in events)

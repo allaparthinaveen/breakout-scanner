@@ -670,7 +670,7 @@ def _default_yfinance_fetcher(ticker: str) -> list[datetime]:
     import yfinance as yf  # local import to keep zero import side effects
 
     t = yf.Ticker(ticker)
-    df = t.get_earnings_dates(limit=12)
+    df = t.get_earnings_dates(limit=24)
     if df is None or getattr(df, "empty", True):
         return []
     out: list[datetime] = []
@@ -957,8 +957,9 @@ def render_probe_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
 
     # yfinance earnings probe
-    lines.extend(["## 10. Earnings-Date Source (`yfinance` vs 20 Known Reports)", ""])
     yf_res = report.get("yfinance_earnings")
+    n_events = yf_res["total_events"] if yf_res else 0
+    lines.extend([f"## 10. Earnings-Date Source (`yfinance` vs {n_events} Known Reports)", ""])
     if not yf_res:
         lines.append("**Status: `NOT_RUN`**.")
     else:

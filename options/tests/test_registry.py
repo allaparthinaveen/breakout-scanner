@@ -34,6 +34,8 @@ def test_all_frozen_registry_files_exist_and_verify_sha256() -> None:
     grad_ids = set()
 
     for path in json_files:
+        if path.name == "SIGNATURE.json":
+            continue
         reg = load_frozen_registry(path)
         found_ids.add(reg.experiment_id)
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -69,10 +71,15 @@ def test_all_frozen_registry_files_exist_and_verify_sha256() -> None:
 def test_prereg_doc_references_every_frozen_hash_and_indicative_limitation() -> None:
     text = PREREG_PATH.read_text(encoding="utf-8")
     assert "INDICATIVE DATA LIMITATION" in text
+    assert "INSUFFICIENT_DATA" in text
     assert "PROVISIONAL" in text
     assert "QUALIFIED" in text
+    assert "PENDING USER CONFIRMATION" in text
+    assert "SIGNATURE.json" in text
 
     for path in sorted(REGISTRY_DIR.glob("*.json")):
+        if path.name == "SIGNATURE.json":
+            continue
         reg = load_frozen_registry(path)
         assert reg.experiment_id in text
         assert reg.sha256 in text

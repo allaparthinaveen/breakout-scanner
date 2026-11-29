@@ -1,3 +1,4 @@
 # Isolated dependencies for the options signal engine.
-# P0 uses Python standard library only (pytest for tests).
 pytest>=8.0.0
+pandas>=2.0.0
+yfinance>=0.2.40

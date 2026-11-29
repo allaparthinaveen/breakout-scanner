@@ -3,7 +3,7 @@
 > **INDICATIVE DATA LIMITATION (First-Page Disclosure):**
 > Any DEV or forward result produced from Alpaca Basic indicative quotes is directional evidence only and **can never exceed `PROVISIONAL`**. No hypothesis may reach `QUALIFIED` or enter any real-money discussion until it passes again on `VERIFIED` forward data (OPRA or cross-checked broker quotes) with verified transaction costs.
 
-**Status:** `FROZEN — SIGNED BY USER (2026-11-29)` (Registry SHA-256 hashes locked prior to P3.2 DEV backtest.)  
+**Status:** `PENDING USER CONFIRMATION` (Awaiting explicit `"I sign"` from user; signature will be recorded in `options/registry/SIGNATURE.json` without changing frozen registry hashes.)  
 **Mission:** Test whether any buyer-only options edge survives real spreads, commissions, and statutory charges in US and NSE lanes. Every hypothesis is allowed to fail; no hypothesis is to be tuned into profitability.
 
 ---
@@ -31,7 +31,8 @@
 - **Return definition (`R`):** `(net_exit_value - net_entry_cost) / net_entry_cost`. Also log P&L per unit of underlying move and underlying-move vs IV-change attribution when IV & Greeks are present (never synthesized when missing).
 - **Data quality:** Primary statistics include `VERIFIED` and `INDICATIVE` observations only. `DEGRADED` is reported separately. `REJECTED` observations are counted by reason and reported as `rejection_rate` beside every result.
 - **Qualification levels (judged strictly on `FULL` + `STRESS2X`):**
-  - **`REJECTED`**: Fails any pass condition, or positive only at `MID` or `P75`. Failure and data are preserved.
+  - **`INSUFFICIENT_DATA`**: `n < min_events` and not positive-only at `MID` or `P75`.
+  - **`REJECTED`**: `n >= min_events` and any pass condition fails, or positive only at `MID` or `P75`. Failure and data are preserved.
   - **`PROVISIONAL`**: Passes on `INDICATIVE` data.
   - **`QUALIFIED`**: Passes again on `VERIFIED` forward data. Only `QUALIFIED` may lead to a tiny real-money discussion.
 
@@ -106,6 +107,6 @@
 ## 6. User Sign-Off (Required Before P3.2 Backtest Code)
 
 - **Reviewer / Owner:** Mr N
-- **Sign-off Status:** `SIGNED / APPROVED`
-- **Signed Date:** `2026-11-29`
-- **Notes:** Approved before P3.2 (`options/research/backtest_us.py`). Frozen registry SHA-256 hashes above remain immutable.
+- **Sign-off Status:** `PENDING USER CONFIRMATION`
+- **Signed Date:** `PENDING`
+- **Notes:** Do not self-sign. Once user explicitly confirms `"I sign"`, record the frozen registry SHA-256 hashes and date in `options/registry/SIGNATURE.json` without modifying any registry file hashes.

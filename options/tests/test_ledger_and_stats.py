@@ -172,6 +172,28 @@ def test_qualification_rejects_positive_only_at_mid_or_p75() -> None:
     assert "positive_only_at_mid_or_p75" in report.reasons
     assert "full_expectancy_not_positive" in report.reasons
 
+    # Positive only at MID/P75 is REJECTED even when n < min_events
+    small_mid_only = _make_obs(10, mid=0.05, p75=0.01, full=-0.03, stress=-0.09, quality=DataQualityStatus.VERIFIED)
+    small_rep = evaluate_qualification(small_mid_only, min_events=100, n_resamples=200, seed=7)
+    assert small_rep.level == QualificationLevel.REJECTED
+    assert "positive_only_at_mid_or_p75" in small_rep.reasons
+
+
+def test_qualification_returns_insufficient_data_when_below_min_events() -> None:
+    # Zero events -> INSUFFICIENT_DATA (never REJECTED)
+    empty_rep = evaluate_qualification([], min_events=100, n_resamples=200, seed=7)
+    assert empty_rep.level == QualificationLevel.INSUFFICIENT_DATA
+
+    # n < min_events with positive FULL -> INSUFFICIENT_DATA
+    small_pos = _make_obs(20, mid=0.20, p75=0.16, full=0.12, stress=0.06, quality=DataQualityStatus.INDICATIVE)
+    pos_rep = evaluate_qualification(small_pos, min_events=100, n_resamples=200, seed=7)
+    assert pos_rep.level == QualificationLevel.INSUFFICIENT_DATA
+
+    # n < min_events with negative everywhere -> INSUFFICIENT_DATA (not MID/P75-only)
+    small_neg = _make_obs(20, mid=-0.02, p75=-0.04, full=-0.06, stress=-0.10, quality=DataQualityStatus.VERIFIED)
+    neg_rep = evaluate_qualification(small_neg, min_events=100, n_resamples=200, seed=7)
+    assert neg_rep.level == QualificationLevel.INSUFFICIENT_DATA
+
 
 def test_qualification_caps_indicative_at_provisional_and_qualifies_verified() -> None:
     ind_obs = _make_obs(110, mid=0.22, p75=0.18, full=0.14, stress=0.08, quality=DataQualityStatus.INDICATIVE)

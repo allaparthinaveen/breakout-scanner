@@ -8,7 +8,7 @@
 
 ---
 
-## 1. Realized Earnings-Move Distributions (INDICATIVE data, DEV only, directional)
+## 1. Realized Earnings-Move Distributions (daily price data)
 
 Computed from locally held daily close prices (`data/research_daily/<TICKER>_1d.pkl`) using exact Section 6.5 BMO/AMC close-to-close definitions. Unknown-timing events are rejected.
 
@@ -49,9 +49,9 @@ Computed from locally held daily close prices (`data/research_daily/<TICKER>_1d.
 
 | Experiment | Hash (8) | Candidates | Usable (%) | Filtered | Control | MID Mean R | P75 Mean R | FULL Mean R (Primary) | STRESS2X Mean R | FULL 90% Boot LB | Rejection Rate | DEV Qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `H1a-US-v1` | `b24a3202` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `REJECTED` |
-| `H1b-US-v1` | `71bc7d1d` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `REJECTED` |
-| `H2-US-v1` | `9f4ae536` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `REJECTED` |
+| `H1a-US-v1` | `b24a3202` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `INSUFFICIENT_DATA` |
+| `H1b-US-v1` | `71bc7d1d` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `INSUFFICIENT_DATA` |
+| `H2-US-v1` | `9f4ae536` | 0 | 0 (0.0%) | 0 | 0 | N/A | N/A | N/A | N/A | N/A | 0.0% | `INSUFFICIENT_DATA` |
 
 ---
 

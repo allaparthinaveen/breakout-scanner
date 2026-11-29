@@ -423,17 +423,46 @@ def evaluate_qualification(
         vals = [o.scenario_returns[sc] for o in usable if sc in o.scenario_returns]
         scenario_expectancies[sc] = (sum(vals) / len(vals)) if vals else None
 
-    fail_reasons: list[str] = []
-    if primary_metrics.sample_size < min_events:
-        fail_reasons.append(
-            f"insufficient_sample_size ({primary_metrics.sample_size} < {min_events})"
-        )
-
     full_mean = scenario_expectancies[FillScenario.FULL]
     stress_mean = scenario_expectancies[FillScenario.STRESS2X]
     mid_mean = scenario_expectancies[FillScenario.MID]
     p75_mean = scenario_expectancies[FillScenario.P75]
 
+    positive_only_at_mid_or_p75 = (
+        (mid_mean is not None and mid_mean > 0.0)
+        or (p75_mean is not None and p75_mean > 0.0)
+    ) and (full_mean is None or full_mean <= 0.0)
+
+    has_indicative = any(
+        o.quality_status == DataQualityStatus.INDICATIVE for o in usable
+    )
+    limitation = INDICATIVE_LIMITATION_NOTE if has_indicative else None
+
+    if primary_metrics.sample_size < min_events:
+        if positive_only_at_mid_or_p75:
+            return QualificationReport(
+                level=QualificationLevel.REJECTED,
+                reasons=(
+                    "positive_only_at_mid_or_p75",
+                    f"insufficient_sample_size ({primary_metrics.sample_size} < {min_events})",
+                ),
+                primary_metrics=primary_metrics,
+                scenario_expectancies=scenario_expectancies,
+                degraded_metrics=degraded_metrics,
+                data_quality_limitation=limitation,
+            )
+        return QualificationReport(
+            level=QualificationLevel.INSUFFICIENT_DATA,
+            reasons=(
+                f"insufficient_sample_size ({primary_metrics.sample_size} < {min_events})",
+            ),
+            primary_metrics=primary_metrics,
+            scenario_expectancies=scenario_expectancies,
+            degraded_metrics=degraded_metrics,
+            data_quality_limitation=limitation,
+        )
+
+    fail_reasons: list[str] = []
     if full_mean is None or full_mean <= 0.0:
         fail_reasons.append("full_expectancy_not_positive")
     if (
@@ -443,18 +472,8 @@ def evaluate_qualification(
         fail_reasons.append("full_bootstrap_lower_bound_not_positive")
     if stress_mean is None or stress_mean <= 0.0:
         fail_reasons.append("stress2x_expectancy_not_positive")
-
-    if fail_reasons and (
-        (mid_mean is not None and mid_mean > 0.0)
-        or (p75_mean is not None and p75_mean > 0.0)
-    ):
-        if full_mean is None or full_mean <= 0.0:
-            fail_reasons.append("positive_only_at_mid_or_p75")
-
-    has_indicative = any(
-        o.quality_status == DataQualityStatus.INDICATIVE for o in usable
-    )
-    limitation = INDICATIVE_LIMITATION_NOTE if has_indicative else None
+    if positive_only_at_mid_or_p75:
+        fail_reasons.append("positive_only_at_mid_or_p75")
 
     if fail_reasons:
         return QualificationReport(

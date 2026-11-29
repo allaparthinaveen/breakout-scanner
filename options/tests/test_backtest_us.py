@@ -11,6 +11,7 @@ from options.core.costs import default_us_cost_schedule
 from options.core.ledger import load_frozen_registry
 from options.core.types import EarningsEvent, EarningsTiming, FillScenario, Market, QualificationLevel
 from options.research.backtest_us import (
+    REALIZED_TABLE_LABEL,
     TABLE_LABEL,
     compute_realized_earnings_moves,
     compute_rv20,
@@ -94,7 +95,7 @@ def test_h0_h1a_h1b_h2_dev_simulations_and_memo_labels() -> None:
     assert h1a.usable_option_events == 1  # unknown timing rejected!
     assert h1a.filtered_events == 1
     assert h1a.rejection_counts["missing_earnings_date_or_timing"] == 1
-    assert h1a.qualification.level == QualificationLevel.REJECTED  # n=1 < 100
+    assert h1a.qualification.level == QualificationLevel.INSUFFICIENT_DATA  # n=1 < 100
     assert h1a.qualification.scenario_expectancies[FillScenario.FULL] is not None
     assert h1a.qualification.scenario_expectancies[FillScenario.FULL] > 0.0
 
@@ -115,6 +116,7 @@ def test_h0_h1a_h1b_h2_dev_simulations_and_memo_labels() -> None:
         strategies=[h1a, h1b, h2],
         historical_snapshots_source=str(FIXTURE_BUNDLE),
     )
-    assert md.count(TABLE_LABEL) >= 3
+    assert f"({REALIZED_TABLE_LABEL})" in md
+    assert md.count(TABLE_LABEL) == 2
     assert "INDICATIVE DATA LIMITATION" in md
     assert "Go / No-Go Memo (Not Proof)" in md

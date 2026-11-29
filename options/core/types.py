@@ -49,6 +49,7 @@ class EarningsTiming(str, Enum):
 
 
 class QualificationLevel(str, Enum):
+    INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
     REJECTED = "REJECTED"
     PROVISIONAL = "PROVISIONAL"
     QUALIFIED = "QUALIFIED"

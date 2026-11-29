@@ -59,6 +59,7 @@ from options.core.types import (
 from options.research.probe_alpaca import classify_et_timestamp_timing
 
 UTC = timezone.utc
+REALIZED_TABLE_LABEL = "daily price data"
 TABLE_LABEL = "INDICATIVE data, DEV only, directional"
 
 DEFAULT_REGISTRY_DIR = Path("options/registry")
@@ -786,7 +787,7 @@ def render_dev_memo_markdown(
         "",
         "---",
         "",
-        f"## 1. Realized Earnings-Move Distributions ({TABLE_LABEL})",
+        f"## 1. Realized Earnings-Move Distributions ({REALIZED_TABLE_LABEL})",
         "",
         "Computed from locally held daily close prices (`data/research_daily/<TICKER>_1d.pkl`) using exact Section 6.5 BMO/AMC close-to-close definitions. Unknown-timing events are rejected.",
         "",
@@ -888,7 +889,7 @@ def run_dev_backtest(
     us_costs = cost_schedule or default_us_cost_schedule()
 
     known_raw = json.loads(known_earnings_path.read_text(encoding="utf-8"))
-    tickers = [str(ev["ticker"]) for ev in known_raw.get("events", [])]
+    tickers = list(dict.fromkeys(str(ev["ticker"]) for ev in known_raw.get("events", [])))
 
     realized_by_ticker: dict[str, list[RealizedMoveRecord]] = {}
     realized_summaries: list[TickerRealizedSummary] = []
