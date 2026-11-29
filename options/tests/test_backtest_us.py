@@ -9,18 +9,26 @@ import pytest
 
 from options.core.costs import default_us_cost_schedule
 from options.core.ledger import load_frozen_registry
-from options.core.types import EarningsEvent, EarningsTiming, FillScenario, Market, QualificationLevel
+from options.core.types import EarningsEvent, EarningsTiming, FillScenario, Market, OptionRight, QualificationLevel
 from options.research.backtest_us import (
+    BARS_TABLE_LABEL,
+    BarOnlyEventInput,
     REALIZED_TABLE_LABEL,
     TABLE_LABEL,
+    candidate_atm_strikes,
+    candidate_expiries_after_event,
     compute_realized_earnings_moves,
     compute_rv20,
+    evaluate_bar_only_dev,
     evaluate_h0_cost_gate,
+    format_occ_symbol,
+    load_bars_cache,
     load_snapshots_bundle,
     prior_realized_median,
     render_dev_memo_markdown,
     run_earnings_straddle_dev,
     run_h2_cheap_iv_dev,
+    save_bars_cache,
 )
 
 REGISTRY_DIR = Path(__file__).resolve().parents[1] / "registry"
@@ -120,3 +128,73 @@ def test_h0_h1a_h1b_h2_dev_simulations_and_memo_labels() -> None:
     assert md.count(TABLE_LABEL) == 2
     assert "INDICATIVE DATA LIMITATION" in md
     assert "Go / No-Go Memo (Not Proof)" in md
+
+
+def test_occ_symbol_expiry_strikes_and_bar_only_dev_summary(tmp_path: Path) -> None:
+    assert format_occ_symbol("AAPL", date(2025, 2, 7), OptionRight.CALL, 237.5) == "AAPL250207C00237500"
+    exps = candidate_expiries_after_event(date(2025, 1, 30), min_calendar_days_after=5)
+    assert exps[0] == date(2025, 2, 7)
+    assert date(2025, 2, 21) in exps
+
+    strikes = candidate_atm_strikes(237.6)
+    assert strikes[0] == 237.5
+
+    h1a_reg = load_frozen_registry(REGISTRY_DIR / "H1a-US-v1.json")
+    us_costs = default_us_cost_schedule()
+
+    # Prior realized move = 10%, so 0.80x = 8.0%; implied = (5.0 + 4.0)/200 = 4.5% -> filtered!
+    prior_closes = {date(2024, 10, 31): 100.0, date(2024, 11, 1): 110.0}
+    recs, summ = compute_realized_earnings_moves(
+        "AAPL",
+        [EarningsEvent("AAPL", Market.US, date(2024, 10, 31), EarningsTiming.AMC, source="test")],
+        prior_closes,
+    )
+    bar_item = BarOnlyEventInput(
+        signal_id="h1a-bar-AAPL-2025-01-30",
+        ticker="AAPL",
+        strategy_id="H1a",
+        earnings_date=date(2025, 1, 30),
+        expiry=date(2025, 2, 7),
+        strike=200.0,
+        call_symbol="AAPL250207C00200000",
+        put_symbol="AAPL250207P00200000",
+        spot_entry=200.0,
+        spot_exit=220.0,
+        call_entry_close=5.0,
+        put_entry_close=4.0,
+        call_exit_close=20.5,
+        put_exit_close=0.5,
+    )
+    bar_summ = evaluate_bar_only_dev(
+        [bar_item],
+        total_2024plus_events=2,
+        realized_by_ticker={"AAPL": recs},
+        registry=h1a_reg,
+        cost_schedule=us_costs,
+    )
+    assert bar_summ.usable_bar_events == 1
+    assert bar_summ.usable_pct == pytest.approx(0.5)
+    assert bar_summ.filtered_events == 1
+    assert bar_summ.filtered_mean_r_bars_only is not None and bar_summ.filtered_mean_r_bars_only > 1.0
+    assert bar_summ.filtered_mean_r_3pct_haircut > bar_summ.filtered_mean_r_6pct_haircut  # type: ignore[operator]
+    assert bar_summ.filtered_mean_r_6pct_haircut > bar_summ.filtered_mean_r_12pct_haircut  # type: ignore[operator]
+
+    # Cache round-trip
+    cache_file = tmp_path / "bars_cache.json"
+    save_bars_cache(cache_file, h1a=([bar_item], 2), h1b=([], 0))
+    (l_h1a, l_tot), (l_h1b, _) = load_bars_cache(cache_file)
+    assert l_tot == 2 and l_h1a == [bar_item] and l_h1b == []
+
+    # Rendered memo includes Section 3B bar-only label and NO BID/ASK disclosure
+    h0_reg = load_frozen_registry(REGISTRY_DIR / "H0-US-v1.json")
+    h0 = evaluate_h0_cost_gate([], h0_registry=h0_reg, cost_schedule=us_costs)
+    md = render_dev_memo_markdown(
+        generated_utc="2026-11-29T00:00:00+00:00",
+        realized_summaries=[summ],
+        h0=h0,
+        strategies=[],
+        historical_snapshots_source="NONE",
+        bar_only_summaries=[bar_summ],
+    )
+    assert BARS_TABLE_LABEL in md
+    assert "NO BID/ASK SPREADS OBSERVED" in md
