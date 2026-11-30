@@ -251,6 +251,55 @@ def _default_tick_size(mid_price: float) -> float:
     return 0.01 if mid_price < 3.0 else 0.05
 
 
+BROKER_SPREAD_RATIO_MAX: float = 1.5
+BROKER_MIN_SAME_MINUTE_CONTRACTS: int = 10
+
+
+def classify_broker_spread_gate(
+    *,
+    median_spread_ratio: float | None,
+    matched_contracts: int,
+    max_ratio: float = BROKER_SPREAD_RATIO_MAX,
+    min_contracts: int = BROKER_MIN_SAME_MINUTE_CONTRACTS,
+) -> dict[str, Any]:
+    """Mechanical P2.2 Item 2 decision rule on the 10 same-minute 5+DTE contracts.
+
+    Disclosure: the 1.5x threshold was chosen after observing 1.76x on the
+    2026-11-30 8-contract 0DTE check (~9 min offset), so it is not purely blind.
+    The 10-contract same-minute 5+DTE sample is the real one-shot test; apply
+    mechanically with no re-running to improve the number.
+    """
+    if median_spread_ratio is None or matched_contracts < min_contracts:
+        return {
+            "decision": "UNDECIDED",
+            "reason": (
+                f"Need at least {min_contracts} matched same-minute 5+DTE contracts "
+                f"(got {matched_contracts})"
+            ),
+            "median_spread_ratio": median_spread_ratio,
+            "threshold": max_ratio,
+        }
+    if median_spread_ratio <= max_ratio:
+        return {
+            "decision": "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY",
+            "reason": (
+                f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x <= {max_ratio:.1f}x; "
+                "indicative accepted as conservative cost proxy (PROVISIONAL cap stays)."
+            ),
+            "median_spread_ratio": median_spread_ratio,
+            "threshold": max_ratio,
+        }
+    return {
+        "decision": "INDICATIVE_REJECTED_FOR_COSTS",
+        "reason": (
+            f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x > {max_ratio:.1f}x; "
+            "judge H0 and FULL fills only on broker-quote samples and price OPRA before going further."
+        ),
+        "median_spread_ratio": median_spread_ratio,
+        "threshold": max_ratio,
+    }
+
+
 def evaluate_broker_quotes_p2_2(
     broker_rows: Sequence[Mapping[str, Any]],
     indicative_quotes: Mapping[str, Mapping[str, Any]],
@@ -330,12 +379,18 @@ def evaluate_broker_quotes_p2_2(
         )
 
     ratios.sort()
+    med_ratio = percentile(ratios, 0.50) if ratios else None
+    gate = classify_broker_spread_gate(
+        median_spread_ratio=med_ratio,
+        matched_contracts=matched,
+    )
     return {
         "status": "PASS" if matched == len(broker_rows) and matched > 0 else "FAIL",
         "contracts_supplied": len(broker_rows),
         "matched_indicative": matched,
-        "median_spread_ratio": percentile(ratios, 0.50) if ratios else None,
+        "median_spread_ratio": med_ratio,
         "share_outside_by_gt_1_tick": (outside_gt_1_tick / matched) if matched > 0 else None,
+        "spread_ratio_decision": gate,
         "rows": details,
     }
 
@@ -834,6 +889,7 @@ def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
     # Detailed Item 2
     item2 = details.get("item2_broker")
     if isinstance(item2, Mapping) and item2.get("rows"):
+        gate = item2.get("spread_ratio_decision") or {}
         lines.extend(
             [
                 "",
@@ -841,6 +897,7 @@ def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
                 f"- Matched: `{item2['matched_indicative']}/{item2['contracts_supplied']}` | "
                 f"Median spread ratio (ind/broker): `{_fmt_num(item2.get('median_spread_ratio'), 'x')}` | "
                 f"Share outside by >1 tick: `{_fmt_rate(item2.get('share_outside_by_gt_1_tick'))}`",
+                f"- Mechanical `1.5x` decision rule: **`{gate.get('decision', 'UNDECIDED')}`** — {gate.get('reason', '')}",
                 "",
                 "| Symbol | Bid Diff | Ask Diff | Mid Diff | Spread% Diff | Spread Ratio | Outside >1 Tick |",
                 "|---|---:|---:|---:|---:|---:|---|",

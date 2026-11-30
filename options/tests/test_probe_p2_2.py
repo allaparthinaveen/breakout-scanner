@@ -16,6 +16,7 @@ from options.core.types import EarningsTiming
 from options.research.probe_alpaca import HttpResponse
 from options.research.probe_p2_2_live import (
     DEFAULT_UNIVERSE_40_PATH,
+    classify_broker_spread_gate,
     evaluate_broker_quotes_p2_2,
     evaluate_earnings_spot_check,
     extract_pre_post_atm_pairs,
@@ -262,3 +263,22 @@ def test_per_call_quote_age_pre_post_pairs_and_10_symbol_picker() -> None:
     assert sum(1 for r in picked if r["bucket"] == "mega_cap") == 4
     assert sum(1 for r in picked if r["bucket"] == "mid_cap") == 3
     assert sum(1 for r in picked if r["bucket"] == "small_cap") == 3
+
+
+def test_broker_spread_ratio_1_5x_mechanical_decision_rule() -> None:
+    # <= 1.5x on 10 contracts -> conservative proxy accepted (PROVISIONAL cap stays)
+    ok_boundary = classify_broker_spread_gate(median_spread_ratio=1.50, matched_contracts=10)
+    assert ok_boundary["decision"] == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY"
+
+    ok_low = classify_broker_spread_gate(median_spread_ratio=1.20, matched_contracts=10)
+    assert ok_low["decision"] == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY"
+
+    # > 1.5x on 10 contracts -> rejected for H0 & FULL, price OPRA
+    rej = classify_broker_spread_gate(median_spread_ratio=1.51, matched_contracts=10)
+    assert rej["decision"] == "INDICATIVE_REJECTED_FOR_COSTS"
+    assert "OPRA" in rej["reason"]
+
+    # Fewer than 10 matched contracts -> UNDECIDED (never defaults)
+    short = classify_broker_spread_gate(median_spread_ratio=1.10, matched_contracts=8)
+    assert short["decision"] == "UNDECIDED"
+    assert classify_broker_spread_gate(median_spread_ratio=None, matched_contracts=10)["decision"] == "UNDECIDED"
