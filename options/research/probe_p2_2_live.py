@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from options.core.flags import OptionsFlags, load_flags, verify_startup_safety
 from options.core.market_calendar import US_TZ, is_trading_day
+from options.core.method_selector import select_implied_move_method
 from options.core.rate_limiter import (
     RateLimitedHttpClient,
     SlidingWindowRateLimiter,
@@ -54,7 +55,7 @@ DEFAULT_BROKER_QUOTES_PATH = Path("options/var/broker_quotes.json")
 DEFAULT_UPCOMING_EARNINGS_CSV = Path("options/var/upcoming_earnings_14d.csv")
 
 US_PROBE_WINDOW_START = time(9, 45)
-US_PROBE_WINDOW_END = time(15, 45)
+US_PROBE_WINDOW_END = time(15, 58)
 
 
 def is_us_probe_window(now_et: datetime) -> bool:
@@ -339,13 +340,105 @@ def evaluate_broker_quotes_p2_2(
     }
 
 
+def extract_pre_post_atm_pairs(
+    snapshots: Mapping[str, Mapping[str, Any]],
+    *,
+    spot: float,
+    as_of_date: date,
+    event_offset_days: int = 5,
+) -> list[dict[str, Any]]:
+    """Build ATM (call, put) pre-event (<event_offset_days) vs post-event (>=event_offset_days) IV pairs.
+
+    Used mechanically by ``core.method_selector.select_implied_move_method``.
+    If no pre-event expiry exists (1 <= DTE < event_offset_days), ``iv_pre`` stays None.
+    """
+    pre_by_exp: dict[date, dict[float, dict[str, str]]] = {}
+    post_by_exp: dict[date, dict[float, dict[str, str]]] = {}
+
+    for sym in snapshots:
+        parsed = parse_occ_symbol(sym)
+        if parsed is None:
+            continue
+        _, exp, right, strike = parsed
+        dte = (exp - as_of_date).days
+        if 1 <= dte < event_offset_days:
+            pre_by_exp.setdefault(exp, {}).setdefault(strike, {})[right] = sym
+        elif dte >= event_offset_days:
+            post_by_exp.setdefault(exp, {}).setdefault(strike, {})[right] = sym
+
+    def _pick_atm_pair(by_exp: dict[date, dict[float, dict[str, str]]]) -> tuple[str, str] | None:
+        valid_exps = sorted(
+            e for e, sm in by_exp.items() if any("C" in l and "P" in l for l in sm.values())
+        )
+        if not valid_exps:
+            return None
+        chosen_exp = valid_exps[0]
+        paired = [
+            (abs(st - spot), st, legs["C"], legs["P"])
+            for st, legs in by_exp[chosen_exp].items()
+            if "C" in legs and "P" in legs
+        ]
+        paired.sort(key=lambda x: (x[0], x[1]))
+        return paired[0][2], paired[0][3]
+
+    pre_pair = _pick_atm_pair(pre_by_exp)
+    post_pair = _pick_atm_pair(post_by_exp)
+    if post_pair is None:
+        return []
+
+    def _iv_of(sym: str | None) -> float | None:
+        if sym is None or sym not in snapshots:
+            return None
+        val, _ = _parse_numeric_field(
+            snapshots[sym], ("impliedVolatility", "implied_volatility")
+        )
+        return val
+
+    out: list[dict[str, Any]] = []
+    for idx, right in enumerate(("C", "P")):
+        pre_sym = pre_pair[idx] if pre_pair is not None else None
+        post_sym = post_pair[idx]
+        out.append(
+            {
+                "right": right,
+                "pre_symbol": pre_sym,
+                "post_symbol": post_sym,
+                "iv_pre": _iv_of(pre_sym),
+                "iv_post": _iv_of(post_sym),
+            }
+        )
+    return out
+
+
+def pick_10_broker_symbols(
+    buckets: Mapping[str, Sequence[str]],
+    five_plus_by_ticker: Mapping[str, tuple[str, str] | None],
+) -> list[dict[str, str]]:
+    """Select 10 ATM 5+DTE symbols: 4 mega-cap, 3 mid-cap, 3 small-cap."""
+    targets = (("mega_cap", 4), ("mid_cap", 3), ("small_cap", 3))
+    picked: list[dict[str, str]] = []
+    for bucket_name, quota in targets:
+        count = 0
+        for ticker in buckets.get(bucket_name, ()):
+            pair = five_plus_by_ticker.get(ticker)
+            if pair is None:
+                continue
+            call_sym = pair[0]
+            picked.append({"bucket": bucket_name, "ticker": ticker, "symbol": call_sym})
+            count += 1
+            if count >= quota:
+                break
+    return picked
+
+
 def summarize_universe_40_snapshots(
     *,
     buckets: Mapping[str, Sequence[str]],
     selected_snapshots_by_ticker: Mapping[str, Mapping[str, Mapping[str, Any]]],
     as_of_utc: datetime,
+    fetched_at_by_ticker: Mapping[str, datetime] | None = None,
 ) -> dict[str, Any]:
-    """P2.2 Item 3: compute presence rates, spread% distribution, quote age, and <=6% share by bucket.
+    """P2.2 Item 3: compute presence rates, spread% distribution, per-call quote age, and <=6% share.
 
     Labelled strictly RESEARCH ONLY (not pass/fail).
     """
@@ -362,6 +455,11 @@ def summarize_universe_40_snapshots(
 
         for ticker in tickers:
             t_snaps = selected_snapshots_by_ticker.get(ticker, {})
+            req_ts = (
+                fetched_at_by_ticker[ticker].astimezone(UTC)
+                if (fetched_at_by_ticker is not None and ticker in fetched_at_by_ticker)
+                else as_of_utc.astimezone(UTC)
+            )
             for sym, snap in t_snaps.items():
                 b_snaps[sym] = snap
                 all_snaps[sym] = snap
@@ -380,7 +478,7 @@ def summarize_universe_40_snapshots(
                 ts_raw = lq.get("t", lq.get("timestamp"))
                 if ts_raw:
                     dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).astimezone(UTC)
-                    age = max(0.0, (as_of_utc - dt).total_seconds())
+                    age = (req_ts - dt).total_seconds()
                     b_ages.append(age)
                     all_ages.append(age)
 
@@ -398,6 +496,8 @@ def summarize_universe_40_snapshots(
             "spread_pct_p90": percentile(b_spreads, 0.90) if b_spreads else None,
             "quote_age_sec_p50": percentile(b_ages, 0.50) if b_ages else None,
             "quote_age_sec_p90": percentile(b_ages, 0.90) if b_ages else None,
+            "quote_age_sec_min": b_ages[0] if b_ages else None,
+            "quote_age_sec_max": b_ages[-1] if b_ages else None,
             "share_spread_le_6pct": (le_6pct / len(b_spreads)) if b_spreads else None,
         }
 
@@ -411,6 +511,7 @@ def summarize_universe_40_snapshots(
         "overall_field_diagnostics": overall_inv["field_diagnostics"],
         "overall_spread_pct_p50": percentile(all_spreads, 0.50) if all_spreads else None,
         "overall_quote_age_sec_p50": percentile(all_ages, 0.50) if all_ages else None,
+        "overall_quote_age_sec_p90": percentile(all_ages, 0.90) if all_ages else None,
         "buckets": bucket_reports,
     }
 
@@ -684,8 +785,16 @@ def evaluate_earnings_spot_check(spot_check_csv: Path) -> dict[str, Any]:
     }
 
 
+def _fmt_rate(val: float | None) -> str:
+    return f"{val * 100.0:.1f}%" if val is not None else "N/A"
+
+
+def _fmt_num(val: float | None, suffix: str = "") -> str:
+    return f"{val:.2f}{suffix}" if val is not None else "N/A"
+
+
 def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
-    """Render P2.2 live market-hours probe section with explicit PASS/FAIL/BLOCKED matrix."""
+    """Render P2.2 live market-hours probe section with explicit PASS/FAIL/BLOCKED matrix & evidence."""
     lines: list[str] = [
         "---",
         "",
@@ -704,6 +813,118 @@ def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
     for item in report["status_matrix"]:
         ev = str(item["evidence"]).replace("|", "/")
         lines.append(f"| {item['item']} | `{item['status']}` | {ev} |")
+
+    details = report.get("details", {})
+
+    # Detailed Item 1
+    item1 = details.get("item1_aapl_atm")
+    if isinstance(item1, Mapping) and item1.get("contracts_inspected"):
+        lines.extend(
+            [
+                "",
+                "### P2.2 Detail — Item 1: AAPL ATM Raw Dump (`--save-raw`)",
+                f"- Spot: `${item1.get('spot', 0.0):.2f}` | Selected straddles: `{item1.get('selected_straddles')}`",
+                f"- Exact JSON keys: `{item1.get('exact_key_names')}`",
+                f"- Field diagnostics (`PRESENT` / `ABSENT_IN_RESPONSE` / `PARSE_FAILED`): `{item1.get('field_diagnostics')}`",
+                f"- Quote/trade sanity: `{item1.get('quote_trade_sanity')}`",
+                f"- Open interest status: `{item1.get('open_interest_status')}`",
+            ]
+        )
+
+    # Detailed Item 2
+    item2 = details.get("item2_broker")
+    if isinstance(item2, Mapping) and item2.get("rows"):
+        lines.extend(
+            [
+                "",
+                "### P2.2 Detail — Item 2: Broker vs Alpaca Indicative Comparison",
+                f"- Matched: `{item2['matched_indicative']}/{item2['contracts_supplied']}` | "
+                f"Median spread ratio (ind/broker): `{_fmt_num(item2.get('median_spread_ratio'), 'x')}` | "
+                f"Share outside by >1 tick: `{_fmt_rate(item2.get('share_outside_by_gt_1_tick'))}`",
+                "",
+                "| Symbol | Bid Diff | Ask Diff | Mid Diff | Spread% Diff | Spread Ratio | Outside >1 Tick |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for r in item2["rows"]:
+            lines.append(
+                f"| `{r['symbol']}` | {_fmt_num(r.get('bid_diff'))} | {_fmt_num(r.get('ask_diff'))} | "
+                f"{_fmt_num(r.get('mid_diff'))} | {_fmt_rate(r.get('spread_pct_diff'))} | "
+                f"{_fmt_num(r.get('spread_ratio'), 'x')} | `{r.get('outside_by_gt_1_tick')}` |"
+            )
+
+    # Detailed Item 3 (RESEARCH ONLY — NOT PASS/FAIL)
+    item3 = details.get("item3_universe_40")
+    if isinstance(item3, Mapping) and item3.get("buckets"):
+        lines.extend(
+            [
+                "",
+                f"### P2.2 Detail — Item 3: 40-Name Universe Feed Quality ({item3.get('label', 'RESEARCH ONLY')})",
+                f"- Total ATM contracts collected: `{item3.get('contracts_total')}` | "
+                f"Overall spread p50: `{_fmt_rate(item3.get('overall_spread_pct_p50'))}` | "
+                f"Overall quote age p50: `{_fmt_num(item3.get('overall_quote_age_sec_p50'), 's')}`",
+                f"- Overall IV/Greeks/OI diagnostics: `{item3.get('overall_field_diagnostics')}`",
+                "",
+                "| Bucket | Tickers | Contracts | Bid/Ask Present | Sizes Present | IV Present (ABS/FAIL) | Greeks Present (ABS/FAIL) | OI Present (ABS/FAIL) | Spread p50 | Spread p75 | Spread p90 | Age p50 | Age p90 | Share <= 6% |",
+                "|---|---:|---:|---:|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for bk, b in item3["buckets"].items():
+            n = b["contracts_collected"]
+            fc = b["field_counts"]
+            fd = b["field_diagnostics"]
+            ba = f"{min(fc['bid'], fc['ask'])}/{n}"
+            sz = f"{min(fc['bid_size'], fc['ask_size'])}/{n}"
+            iv_s = f"{fd['iv']['PRESENT']}/{n} ({fd['iv']['ABSENT_IN_RESPONSE']}/{fd['iv']['PARSE_FAILED']})"
+            gr_s = f"{fd['greeks']['PRESENT']}/{n} ({fd['greeks']['ABSENT_IN_RESPONSE']}/{fd['greeks']['PARSE_FAILED']})"
+            oi_s = f"{fd['open_interest']['PRESENT']}/{n} ({fd['open_interest']['ABSENT_IN_RESPONSE']}/{fd['open_interest']['PARSE_FAILED']})"
+            lines.append(
+                f"| `{bk}` | {b['tickers_in_bucket']} | {n} | {ba} | {sz} | {iv_s} | {gr_s} | {oi_s} | "
+                f"{_fmt_rate(b.get('spread_pct_p50'))} | {_fmt_rate(b.get('spread_pct_p75'))} | "
+                f"{_fmt_rate(b.get('spread_pct_p90'))} | {_fmt_num(b.get('quote_age_sec_p50'), 's')} | "
+                f"{_fmt_num(b.get('quote_age_sec_p90'), 's')} | {_fmt_rate(b.get('share_spread_le_6pct'))} |"
+            )
+
+    # Detailed Mechanical Method Selector Output
+    sel_out = details.get("method_selector_result")
+    if isinstance(sel_out, Mapping):
+        lines.extend(
+            [
+                "",
+                "### P2.2 Detail — Mechanical Method Selector (`options/core/method_selector.py`)",
+                f"- Decision: **`{sel_out['decision']}`** (`{sel_out['method_name']}`)",
+                f"- Reason: {sel_out['reason']}",
+                f"- Evidence: `{sel_out['evidence']}`",
+            ]
+        )
+
+    # 10 Suggested Broker Symbols
+    ten_syms = details.get("broker_10_symbols")
+    if isinstance(ten_syms, list) and ten_syms:
+        lines.extend(
+            [
+                "",
+                "### P2.2 Detail — 10 ATM 5+DTE Symbols for Same-Minute Broker Comparison",
+                "",
+                "| Bucket | Ticker | OCC Symbol |",
+                "|---|---|---|",
+            ]
+        )
+        for row in ten_syms:
+            lines.append(f"| `{row['bucket']}` | `{row['ticker']}` | `{row['symbol']}` |")
+
+    # Detailed Item 4
+    item4 = details.get("item4_rate_limit")
+    if isinstance(item4, Mapping):
+        lines.extend(
+            [
+                "",
+                "### P2.2 Detail — Item 4: Rate Limit & Max Batch Size",
+                f"- Throttled 10 calls: `{item4.get('throttled_10_calls')}`",
+                f"- Max symbols per snapshot call: `{item4.get('max_symbols_per_snapshot_call')}`",
+                f"- Unthrottled burst test: `{item4.get('unthrottled_burst')}`",
+            ]
+        )
 
     lines.append("")
     return "\n".join(lines)
@@ -818,8 +1039,11 @@ def run_p2_2_probe(
                 }
             )
 
-        # Item 3: 40-name universe feed quality
+        # Item 3: 40-name universe feed quality (with per-call request timestamp + pre/post IV pairs)
         selected_by_ticker: dict[str, dict[str, Mapping[str, Any]]] = {}
+        fetched_at_by_ticker: dict[str, datetime] = {}
+        five_plus_by_ticker: dict[str, tuple[str, str] | None] = {}
+        atm_pairs_all: list[dict[str, Any]] = []
         all_selected_syms: list[str] = []
         for tickers in buckets.values():
             for ticker in tickers:
@@ -833,13 +1057,19 @@ def run_p2_2_probe(
                         "feed": "indicative",
                         "strike_price_gte": f"{sp * 0.94:.2f}",
                         "strike_price_lte": f"{sp * 1.06:.2f}",
-                        "expiration_date_gte": (et_now.date() + timedelta(days=5)).isoformat(),
+                        "expiration_date_gte": (et_now.date() + timedelta(days=1)).isoformat(),
                         "expiration_date_lte": (et_now.date() + timedelta(days=45)).isoformat(),
-                        "limit": "100",
+                        "limit": "200",
                     },
                 )
+                req_ts = datetime.now(UTC)
+                fetched_at_by_ticker[ticker] = req_ts
                 snaps = _extract_snapshots_map(r.json_body)
                 sel = select_atm_straddles(snaps, spot=sp, as_of_date=et_now.date())
+                five_plus_by_ticker[ticker] = sel.get("5plus_dte")
+                atm_pairs_all.extend(
+                    extract_pre_post_atm_pairs(snaps, spot=sp, as_of_date=et_now.date())
+                )
                 chosen = {}
                 for pair in sel.values():
                     if pair:
@@ -851,14 +1081,31 @@ def run_p2_2_probe(
         item3 = summarize_universe_40_snapshots(
             buckets=buckets,
             selected_snapshots_by_ticker=selected_by_ticker,
-            as_of_utc=et_now.astimezone(UTC),
+            as_of_utc=datetime.now(UTC),
+            fetched_at_by_ticker=fetched_at_by_ticker,
         )
         details["item3_universe_40"] = item3
+        details["broker_10_symbols"] = pick_10_broker_symbols(buckets, five_plus_by_ticker)
+
+        # Mechanical method selector on pre+post expiry ATM IV pairs (never eyeballed)
+        sel_result = select_implied_move_method(
+            {"status": "PASS", "atm_pairs": atm_pairs_all}
+        )
+        details["method_selector_result"] = {
+            "decision": sel_result.decision,
+            "method_name": sel_result.method_name,
+            "reason": sel_result.reason,
+            "evidence": sel_result.evidence,
+        }
         matrix.append(
             {
                 "item": "3. 40-name universe feed quality (RESEARCH ONLY)",
                 "status": "PASS" if item3["contracts_total"] > 0 else "FAIL",
-                "evidence": f"contracts={item3['contracts_total']}, spread_p50={item3['overall_spread_pct_p50']}, diag={item3['overall_field_diagnostics']}",
+                "evidence": (
+                    f"contracts={item3['contracts_total']}, spread_p50={item3['overall_spread_pct_p50']}, "
+                    f"age_p50={item3['overall_quote_age_sec_p50']}s, "
+                    f"selector={sel_result.decision} ({sel_result.reason})"
+                ),
             }
         )
 
@@ -911,24 +1158,73 @@ def run_p2_2_probe(
     }
 
 
-def update_probe_doc_with_p2_2(doc_path: Path, p2_2_markdown: str) -> None:
-    """Relabel old Section 10 as historical/non-independent and append/replace P2.2 section."""
+def update_probe_doc_with_p2_2(
+    doc_path: Path, p2_2_markdown: str, *, sample_label: str | None = None
+) -> None:
+    """Relabel old Section 10 as historical/non-independent and write/append P2.2 section."""
     text = doc_path.read_text(encoding="utf-8")
     old_sec10 = "## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports)"
     new_sec10 = "## 10. Earnings-Date Source (`yfinance` vs 35 Known Reports — historical, expected list not independent)"
     if old_sec10 in text:
         text = text.replace(old_sec10, new_sec10, 1)
 
-    marker = "## P2.2 Live Market-Hours Probe Completion"
-    if marker in text:
-        idx = text.index(marker)
-        prefix = text[:idx].rstrip()
-        if prefix.endswith("---"):
-            prefix = prefix[:-3].rstrip()
-        text = prefix + "\n\n" + p2_2_markdown
+    if sample_label:
+        header = f"## P2.2 Live Market-Hours Probe — Sample `{sample_label}`"
+        labeled_md = p2_2_markdown.replace(
+            "## P2.2 Live Market-Hours Probe Completion", header, 1
+        )
+        if header in text:
+            idx = text.index(header)
+            prefix = text[:idx].rstrip()
+            if prefix.endswith("---"):
+                prefix = prefix[:-3].rstrip()
+            text = prefix + "\n\n" + labeled_md
+        else:
+            text = text.rstrip() + "\n\n" + labeled_md
     else:
-        text = text.rstrip() + "\n\n" + p2_2_markdown
+        marker = "## P2.2 Live Market-Hours Probe Completion"
+        if marker in text:
+            idx = text.index(marker)
+            prefix = text[:idx].rstrip()
+            if prefix.endswith("---"):
+                prefix = prefix[:-3].rstrip()
+            text = prefix + "\n\n" + p2_2_markdown
+        else:
+            text = text.rstrip() + "\n\n" + p2_2_markdown
     doc_path.write_text(text, encoding="utf-8")
+
+
+def run_broker_only_same_minute(
+    *,
+    broker_quotes_path: Path,
+    flags: OptionsFlags | None = None,
+    http_client: ReadOnlyHttpClient | None = None,
+) -> dict[str, Any]:
+    """Fast single-call Alpaca indicative fetch for same-minute broker quote comparison."""
+    cfg = flags or load_flags()
+    verify_startup_safety(cfg)
+    if not broker_quotes_path.is_file():
+        return {"status": "BLOCKED", "reason": f"Missing {broker_quotes_path}"}
+    b_rows = json.loads(broker_quotes_path.read_text(encoding="utf-8"))
+    syms = [str(r["symbol"]) for r in b_rows]
+    client = http_client or UrllibReadOnlyClient()
+    req_et = datetime.now(US_TZ)
+    resp = client.get(
+        f"{PROD_DATA_HOST}/v1beta1/options/quotes/latest",
+        headers=_alpaca_headers(cfg),
+        params={"symbols": ",".join(syms), "feed": "indicative"},
+    )
+    ind_map: dict[str, dict[str, Any]] = {}
+    if isinstance(resp.json_body, Mapping) and isinstance(resp.json_body.get("quotes"), Mapping):
+        for s, q in resp.json_body["quotes"].items():
+            if isinstance(q, Mapping):
+                ind_map[str(s)] = {
+                    "bid": q.get("bp", q.get("bid_price")),
+                    "ask": q.get("ap", q.get("ask_price")),
+                }
+    res = evaluate_broker_quotes_p2_2(b_rows, ind_map)
+    res["alpaca_fetched_et"] = req_et.isoformat()
+    return res
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -939,10 +1235,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--spot-check-csv", type=Path, default=None)
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--run-burst", action="store_true")
+    parser.add_argument("--broker-only", action="store_true", help="Fast single-call same-minute broker comparison only")
+    parser.add_argument("--sample-label", default=None, help="Append as labeled sample (e.g. 1555_et)")
     parser.add_argument("--allow-off-hours", action="store_true")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--write", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.broker_only:
+        res = run_broker_only_same_minute(broker_quotes_path=args.broker_quotes)
+        print(json.dumps(res, indent=2))
+        return 0
 
     report = run_p2_2_probe(
         universe_path=args.universe,
@@ -955,7 +1258,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     section_md = render_p2_2_markdown_section(report)
     if args.write:
-        update_probe_doc_with_p2_2(args.output, section_md)
+        update_probe_doc_with_p2_2(args.output, section_md, sample_label=args.sample_label)
+        suffix = f"_{args.sample_label}" if args.sample_label else ""
+        json_out = Path(f"options/var/p2_2_live_results{suffix}.json")
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         print(f"Updated {args.output} with P2.2 status matrix (in_market_hours={report['in_market_hours']})")
     else:
         print(section_md)

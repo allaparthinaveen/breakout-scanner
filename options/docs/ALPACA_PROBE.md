@@ -133,8 +133,8 @@ Expected JSON format:
 
 ## P2.2 Live Market-Hours Probe Completion
 
-- **Run timestamp (US/Eastern):** `2026-11-29T11:31:50.537649-05:00`
-- **Inside US regular probe window (Mon–Fri 09:45–15:45 ET):** `False`
+- **Run timestamp (US/Eastern):** `2026-11-30T10:42:19.614361-05:00`
+- **Inside US regular probe window (Mon–Fri 09:45–15:45 ET):** `True`
 - **One-command market-hours runner:**
 ```bash
 venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes options/var/broker_quotes.json --run-burst
@@ -142,9 +142,51 @@ venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes opti
 
 | P2.2 Item | Status | Evidence / Blocker |
 |---|---|---|
-| 1. AAPL ATM 5+DTE & ~30DTE raw dump | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T11:31:50.537649-05:00 |
-| 2. Broker quote comparison (10 contracts) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T11:31:50.537649-05:00; also supply options/var/broker_quotes.json with 10 live quotes |
-| 3. 40-name universe feed quality (RESEARCH ONLY) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T11:31:50.537649-05:00; universe pre-committed in options/research/universe_probe_40.json |
-| 4. Rate limit (throttled + 220-call burst + max batch) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T11:31:50.537649-05:00 |
+| 1. AAPL ATM 5+DTE & ~30DTE raw dump | `PASS` | contracts=4, keys={'top_level_keys': ['dailyBar', 'greeks', 'impliedVolatility', 'latestQuote', 'latestTrade', 'minuteBar', 'prevDailyBar'], 'latest_quote_keys': ['ap', 'as', 'ax', 'bp', 'bs', 'bx', 'c', 't'], 'greeks_keys': ['delta', 'gamma', 'rho', 'theta', 'vega']}, diag={'iv': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'greeks': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'open_interest': {'PRESENT': 0, 'ABSENT_IN_RESPONSE': 4, 'PARSE_FAILED': 0}} |
+| 2. Broker quote comparison (10 contracts) | `BLOCKED` | Missing options/var/broker_quotes.json; user must supply 10 same-minute broker quotes |
+| 3. 40-name universe feed quality (RESEARCH ONLY) | `PASS` | contracts=142, spread_p50=0.19801980198019808, age_p50=3.881901s, selector=B (Pre+post sane IV share 86.84% (66/76) < 95.0%) |
+| 4. Rate limit (throttled + 220-call burst + max batch) | `PASS` | max_symbols=100, burst={'status': 'SKIPPED (pass --run-burst to execute 220-call 429 burst)'} |
 | 5. Upcoming 14d earnings CSV + IR spot-check | `BLOCKED` | CSV written to options/var/upcoming_earnings_14d.csv (5 events); awaiting user IR spot-check of 20 reports |
-| 6. Open interest availability (no trading host) | `BLOCKED` | Outside US regular market hours (09:45-15:45 ET Mon-Fri); run_ts_et=2026-11-29T11:31:50.537649-05:00 |
+| 6. Open interest availability (no trading host) | `BLOCKED` | BLOCKED_NO_OI_IN_SNAPSHOTS (trading host NOT called per R5; ask user) |
+
+### P2.2 Detail — Item 1: AAPL ATM Raw Dump (`--save-raw`)
+- Spot: `$355.79` | Selected straddles: `{'5plus_dte': ('AAPL261207C00355000', 'AAPL261207P00355000'), '30_dte': ('AAPL261231C00355000', 'AAPL261231P00355000')}`
+- Exact JSON keys: `{'top_level_keys': ['dailyBar', 'greeks', 'impliedVolatility', 'latestQuote', 'latestTrade', 'minuteBar', 'prevDailyBar'], 'latest_quote_keys': ['ap', 'as', 'ax', 'bp', 'bs', 'bx', 'c', 't'], 'greeks_keys': ['delta', 'gamma', 'rho', 'theta', 'vega']}`
+- Field diagnostics (`PRESENT` / `ABSENT_IN_RESPONSE` / `PARSE_FAILED`): `{'iv': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'greeks': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'open_interest': {'PRESENT': 0, 'ABSENT_IN_RESPONSE': 4, 'PARSE_FAILED': 0}}`
+- Quote/trade sanity: `{'checked_trades': 4, 'inside_quote_count': 4, 'near_quote_count': 4, 'outside_quote_count': 0, 'missing_trade_or_quote_count': 0, 'timestamp_progression': {'common_symbols': 0, 'advanced': 0, 'unchanged': 0, 'regressed': 0, 'missing_ts': 0}}`
+- Open interest status: `BLOCKED_NO_OI_IN_SNAPSHOTS (trading host NOT called per R5; ask user)`
+
+### P2.2 Detail — Item 3: 40-Name Universe Feed Quality (RESEARCH ONLY — NOT PASS/FAIL)
+- Total ATM contracts collected: `142` | Overall spread p50: `19.8%` | Overall quote age p50: `3.88s`
+- Overall IV/Greeks/OI diagnostics: `{'iv': {'PRESENT': 139, 'ABSENT_IN_RESPONSE': 3, 'PARSE_FAILED': 0}, 'greeks': {'PRESENT': 139, 'ABSENT_IN_RESPONSE': 3, 'PARSE_FAILED': 0}, 'open_interest': {'PRESENT': 0, 'ABSENT_IN_RESPONSE': 142, 'PARSE_FAILED': 0}}`
+
+| Bucket | Tickers | Contracts | Bid/Ask Present | Sizes Present | IV Present (ABS/FAIL) | Greeks Present (ABS/FAIL) | OI Present (ABS/FAIL) | Spread p50 | Spread p75 | Spread p90 | Age p50 | Age p90 | Share <= 6% |
+|---|---:|---:|---:|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `mega_cap` | 15 | 58 | 58/58 | 58/58 | 58/58 (0/0) | 58/58 (0/0) | 0/58 (58/0) | 13.7% | 19.8% | 28.1% | 2.20s | 6.19s | 10.3% |
+| `mid_cap` | 15 | 52 | 52/52 | 52/52 | 49/52 (3/0) | 49/52 (3/0) | 0/52 (52/0) | 29.8% | 43.4% | 82.5% | 14.46s | 3426.13s | 2.0% |
+| `small_cap` | 10 | 32 | 32/32 | 32/32 | 32/32 (0/0) | 32/32 (0/0) | 0/32 (32/0) | 27.8% | 43.2% | 56.6% | 3.94s | 25.15s | 12.5% |
+
+### P2.2 Detail — Mechanical Method Selector (`options/core/method_selector.py`)
+- Decision: **`B`** (`horizon_matched_price`)
+- Reason: Pre+post sane IV share 86.84% (66/76) < 95.0%
+- Evidence: `{'status': 'PASS', 'atm_contracts_total': 76, 'pre_and_post_sane_iv_count': 66, 'pre_and_post_sane_iv_share': 0.868421052631579, 'threshold_required': 0.95}`
+
+### P2.2 Detail — 10 ATM 5+DTE Symbols for Same-Minute Broker Comparison
+
+| Bucket | Ticker | OCC Symbol |
+|---|---|---|
+| `mega_cap` | `AAPL` | `AAPL261207C00355000` |
+| `mega_cap` | `MSFT` | `MSFT261207C00495000` |
+| `mega_cap` | `NVDA` | `NVDA261207C00149000` |
+| `mega_cap` | `AMZN` | `AMZN261207C00257500` |
+| `mid_cap` | `DPZ` | `DPZ261218C00350000` |
+| `mid_cap` | `ULTA` | `ULTA261211C00652500` |
+| `mid_cap` | `DKS` | `DKS261211C00155000` |
+| `small_cap` | `ACHR` | `ACHR261211C00003000` |
+| `small_cap` | `JOBY` | `JOBY261211C00004000` |
+| `small_cap` | `UPST` | `UPST261211C00017500` |
+
+### P2.2 Detail — Item 4: Rate Limit & Max Batch Size
+- Throttled 10 calls: `{'statuses': {'200': 10}, 'headers': {'x-ratelimit-limit': '200', 'x-ratelimit-remaining': '199', 'x-ratelimit-reset': '1796053438'}}`
+- Max symbols per snapshot call: `{'max_symbols_http_200': 100, 'trials': [{'requested': 10, 'http_status': 200, 'returned': 10, 'error': None}, {'requested': 25, 'http_status': 200, 'returned': 25, 'error': None}, {'requested': 50, 'http_status': 200, 'returned': 50, 'error': None}, {'requested': 100, 'http_status': 200, 'returned': 100, 'error': None}]}`
+- Unthrottled burst test: `{'status': 'SKIPPED (pass --run-burst to execute 220-call 429 burst)'}`

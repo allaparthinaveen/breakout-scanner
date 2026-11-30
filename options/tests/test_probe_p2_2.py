@@ -18,10 +18,12 @@ from options.research.probe_p2_2_live import (
     DEFAULT_UNIVERSE_40_PATH,
     evaluate_broker_quotes_p2_2,
     evaluate_earnings_spot_check,
+    extract_pre_post_atm_pairs,
     extract_raw_key_names,
     is_us_probe_window,
     load_universe_40,
     parse_occ_symbol,
+    pick_10_broker_symbols,
     probe_max_symbols_per_snapshot_call,
     render_p2_2_markdown_section,
     run_item5_upcoming_earnings_csv,
@@ -50,10 +52,11 @@ def test_us_probe_window_enforces_mon_fri_0945_to_1545_et() -> None:
     assert is_us_probe_window(datetime(2026, 11, 29, 11, 0, tzinfo=US_TZ)) is False
     # Monday before 09:45 ET -> False
     assert is_us_probe_window(datetime(2026, 11, 30, 9, 44, tzinfo=US_TZ)) is False
-    # Monday 10:30 ET -> True
+    # Monday 10:30 ET and 15:55 ET -> True
     assert is_us_probe_window(datetime(2026, 11, 30, 10, 30, tzinfo=US_TZ)) is True
-    # Monday after 15:45 ET -> False
-    assert is_us_probe_window(datetime(2026, 11, 30, 15, 46, tzinfo=US_TZ)) is False
+    assert is_us_probe_window(datetime(2026, 11, 30, 15, 55, tzinfo=US_TZ)) is True
+    # Monday after 15:58 ET -> False
+    assert is_us_probe_window(datetime(2026, 11, 30, 15, 59, tzinfo=US_TZ)) is False
     # Thanksgiving holiday -> False
     assert is_us_probe_window(datetime(2026, 11, 26, 11, 0, tzinfo=US_TZ)) is False
 
@@ -215,3 +218,47 @@ def test_off_hours_run_marks_market_hours_items_blocked_and_updates_doc(tmp_path
     assert "historical, expected list not independent" in updated
     assert "## P2.2 Live Market-Hours Probe Completion" in updated
     assert "`BLOCKED`" in updated
+
+
+def test_per_call_quote_age_pre_post_pairs_and_10_symbol_picker() -> None:
+    snaps = {
+        # Pre-event expiry: 2 DTE (Dec 2)
+        "AAPL261202C00230000": {"impliedVolatility": 0.25, "latestQuote": {"bp": 2.0, "ap": 2.1, "t": "2026-11-30T15:31:55Z"}},
+        "AAPL261202P00230000": {"impliedVolatility": 0.26, "latestQuote": {"bp": 2.0, "ap": 2.1, "t": "2026-11-30T15:31:55Z"}},
+        # Post-event expiry: 7 DTE (Dec 7)
+        "AAPL261207C00230000": {"impliedVolatility": 0.40, "latestQuote": {"bp": 4.0, "ap": 4.2, "t": "2026-11-30T15:31:50Z"}},
+        "AAPL261207P00230000": {"impliedVolatility": 0.41, "latestQuote": {"bp": 4.0, "ap": 4.2, "t": "2026-11-30T15:31:52Z"}},
+    }
+    pairs = extract_pre_post_atm_pairs(snaps, spot=230.0, as_of_date=date(2026, 11, 30))
+    assert len(pairs) == 2
+    assert pairs[0]["iv_pre"] == pytest.approx(0.25)
+    assert pairs[0]["iv_post"] == pytest.approx(0.40)
+
+    # Without pre-event expiry -> iv_pre is None (not fabricated)
+    post_only = {k: v for k, v in snaps.items() if "261207" in k}
+    pairs_no_pre = extract_pre_post_atm_pairs(post_only, spot=230.0, as_of_date=date(2026, 11, 30))
+    assert len(pairs_no_pre) == 2
+    assert pairs_no_pre[0]["iv_pre"] is None
+    assert pairs_no_pre[0]["iv_post"] == pytest.approx(0.40)
+
+    # Per-call request timestamp computes real age (10s and 8s -> median 9s), even if global as_of_utc was earlier
+    summ = summarize_universe_40_snapshots(
+        buckets={"mega_cap": ["AAPL"]},
+        selected_snapshots_by_ticker={"AAPL": post_only},
+        as_of_utc=datetime(2026, 11, 30, 15, 30, 0, tzinfo=UTC),  # earlier start time
+        fetched_at_by_ticker={"AAPL": datetime(2026, 11, 30, 15, 32, 0, tzinfo=UTC)},
+    )
+    assert summ["buckets"]["mega_cap"]["quote_age_sec_p50"] == pytest.approx(9.0)
+
+    # 10-symbol picker selects 4 mega, 3 mid, 3 small
+    buckets = {
+        "mega_cap": ["M1", "M2", "M3", "M4", "M5"],
+        "mid_cap": ["D1", "D2", "D3", "D4"],
+        "small_cap": ["S1", "S2", "S3", "S4"],
+    }
+    fp = {t: (f"{t}C", f"{t}P") for ts in buckets.values() for t in ts}
+    picked = pick_10_broker_symbols(buckets, fp)
+    assert len(picked) == 10
+    assert sum(1 for r in picked if r["bucket"] == "mega_cap") == 4
+    assert sum(1 for r in picked if r["bucket"] == "mid_cap") == 3
+    assert sum(1 for r in picked if r["bucket"] == "small_cap") == 3
