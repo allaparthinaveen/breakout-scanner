@@ -1,52 +1,54 @@
 # DRAFT — NOT SIGNED — HASHES TBD
 # Pre-Registration v2 (Final Signing Package): Buyer-Only Shadow/Paper Options Signal Engine
 
-> **STATUS: `DRAFT — NOT SIGNED — HASHES TBD` (Option 3 Adopted — Ready for Final User Sign-Off)**  
-> Do **NOT** create v2 registry JSONs, stamp `options/registry/SIGNATURE.json`, or write P4 production code until the user explicitly confirms `"I sign"`. All v1 registry JSONs in `options/registry/` remain byte-for-byte untouched.
+> **STATUS: `DRAFT — NOT SIGNED — HASHES TBD` (Option 3 + `H0-US-v2` — Ready for Final User Sign-Off)**  
+> Do **NOT** create v2 registry JSONs (`H0-US-v2.json`, `H1a-US-v2.json`, `H1b-US-v2.json`), stamp `options/registry/SIGNATURE.json`, or write P4 production code until the user explicitly confirms `"I sign"`. **`H0-US-v1` and ALL v1 registry files in `options/registry/` stay byte-identical forever.**
 
 > **INDICATIVE DATA LIMITATION & P2.2 ITEM 2 `DEFERRED` STANDING DISCLOSURE (First-Page Disclosure):**  
 > P2.2 Item 2 (broker quote pairing) is **`DEFERRED` (not passed)**. **Alpaca indicative spreads are unvalidated against broker quotes, results are directional only, and the pairing test (or OPRA) is mandatory before any result is called more than directional, before any `QUALIFIED` consideration, and before any real-money discussion.** Any DEV or forward result produced from Alpaca Basic indicative quotes can never exceed `PROVISIONAL`. Qualification requires passing again on `VERIFIED` forward data (OPRA or cross-checked broker quotes) with verified transaction costs.
 
 ---
 
-## 1. Option 3 Decision, Scope & Hard Stop Rule (US Lane)
+## 1. Option 3 Decision, Scope & `H0-US-v2` Decision Contract (US Lane)
 
-Following P2.2 market-hours feed-quality results and the Section 6 sample-size calculation (`~8–12` expected filtered events across two seasons vs unchanged `min_filtered_events = 100`), the owner adopted **Option 3**:
+Following P2.2 market-hours feed-quality results and the Section 6 sample-size calculation (`~8–12` expected filtered events across two seasons vs unchanged `min_filtered_events = 100`), the owner adopted **Option 3** and promoted the US cost gate to a dedicated new frozen experiment ID **`H0-US-v2`**:
 
 ### Active Scope & Graduation Matrix
 | Experiment / Track | Role Under v2 | Graduation Test? | Data Role | Status |
 |---|---|---|---|---|
-| **`H0-US` (`H0-US-v1`)** | **Sole US decision test (cost gate)** | Prerequisite decision gate | `FORWARD` (post-`forward_start_date`) | Frozen (`871a5679...`, untouched) |
-| **`H1a-US-v2`** | **Descriptive-only** (Method B, `<= 0.80x`) | **No (non-graduation)** | **`DEV` only (NOT `FORWARD`)** | Draft (JSON not created yet) |
-| **`H1b-US-v2`** | **Descriptive-only** (Method B, `<= 0.80x`) | **No (non-graduation)** | **`DEV` only (NOT `FORWARD`)** | Draft (JSON not created yet) |
-| **`H2-US` (`H2-US-v1`)** | Cheap IV straddle (daily ATM 30DTE IV history build only) | No (blocked) | History collection | **`BLOCKED_NO_IV_HISTORY`** |
-| **`H3-US` (`H3-US-v1`)** | Diagnostic shadow VCP arm | **No (diagnostic only)** | Descriptive | Frozen (`e92dcacd...`, untouched) |
-| **`H1a-NSE-v1`** | **Sole remaining graduation test** (pending N-track broker/cost sign-off) | **Yes (only graduation test)** | `FORWARD` (after N-track sign-off) | Frozen (`d7ff8829...`, untouched) |
+| **`H0-US-v2`** *(supersedes `H0-US-v1`)* | **Sole US decision test (cost gate)** | Prerequisite decision gate | `FORWARD` (post-`forward_start_date`) | Draft (JSON not created yet) |
+| **`H1a-US-v2`** *(supersedes `H1a-US-v1`)* | **Descriptive-only** (Method B, `<= 0.80x`) | **No (non-graduation)** | **`DEV` only (NOT `FORWARD`)** | Draft (JSON not created yet) |
+| **`H1b-US-v2`** *(supersedes `H1b-US-v1`)* | **Descriptive-only** (Method B, `<= 0.80x`) | **No (non-graduation)** | **`DEV` only (NOT `FORWARD`)** | Draft (JSON not created yet) |
+| **`H2-US-v1`** | Cheap IV straddle (daily ATM 30DTE IV history build only) | No (blocked) | History collection | **`BLOCKED_NO_IV_HISTORY`** (v1 byte-identical) |
+| **`H3-US-v1`** | Diagnostic shadow VCP arm | **No (diagnostic only)** | Descriptive | Frozen (`e92dcacd...`, v1 byte-identical) |
+| **`H1a-NSE-v1`** | **Sole remaining graduation test** (pending N-track broker/cost sign-off) | **Yes (only graduation test)** | `FORWARD` (after N-track sign-off) | Frozen (`d7ff8829...`, v1 byte-identical) |
 
 - **Graduation tests remaining:** **`1` (`H1a-NSE-v1` only).** Zero US strategies are graduation tests under v2.
-- **H2-US:** Remains **`BLOCKED_NO_IV_HISTORY`** behind `OPTIONS_H2_ENABLED=false`; P4 captures daily ATM `~30 DTE` IV on the 40-name list to build historical IV series.
+- **v1 Registry Immutability (Explicit):** **`H0-US-v1` and ALL v1 registry files in `options/registry/` stay byte-identical forever.** They are never edited in place; `H0-US-v1`, `H1a-US-v1`, and `H1b-US-v1` are simply recorded as superseded by the new v2 experiment IDs at signing.
 
-### Pre-Registered `H0-US` Measurement Window, Pass Condition & Stop Rule (Locked Before Any Forward Data)
-- **Frozen Parameters (`options/registry/H0-US-v1.json`, SHA-256 `871a56793ee757112006e0fa698a701375f9516c7822111c719eb0b67fee7128`):**
-  - Max round-trip cost: **`<= 6.0%` of mid premium** (`max_round_trip_cost_pct = 0.06`, spread + commissions/regulatory fees).
-  - Minimum passing fraction: **`>= 80.0%` of valid events** (`min_passing_event_fraction = 0.80`).
-  - Quote staleness cap: **`<= 60 seconds`** (`staleness_limit_sec = 60`).
-  - Fixed intraday companion panel: **`40` names** (`options/research/universe_probe_40.json`), **`5` samples per regular trading day**.
-- **Measurement Window (defined before any forward data):**
-  - Strictly post-burn-in: **`2027-01-04` (`forward_start_date`) through `2027-03-31`** (US Earnings Season 1, ~61 regular US trading days).
-  - All observations strictly before `2027-01-04` (including the 2-week operational burn-in gate) are excluded and reported separately as `burn_in_count`.
-- **Pass Condition (evaluated mechanically once on `2027-03-31` close data):**
-  - **Primary pass criterion:** Across all confirmed earnings events in the frozen `S&P 500 ∪ Nasdaq-100` universe during `2027-01-04`–`2027-03-31` with valid non-stale (`<= 60s`) ATM `>= 5 DTE` straddle quotes (and passing the volume liquidity gate), round-trip cost (bid/ask spread + fees) is **`<= 6.0%` of mid premium in `>= 80.0%` of valid events**.
-  - **Companion diagnostic:** The fixed 40-name `5x/day` intraday panel over the same `2027-01-04`–`2027-03-31` window is reported alongside overall and by bucket (`mega_cap`, `mid_cap`, `small_cap`).
+### Pre-Registered `H0-US-v2` Contract (Window, Denominator, Min Count, Pairing Prerequisite & Stop Rule)
+All parameters below will be frozen inside the new registry file **`options/registry/H0-US-v2.json`** (NOT created yet):
+- **Measurement Window:** Strictly post-burn-in, from **`forward_start_date = 2027-01-04` through `2027-03-31`** (US Earnings Season 1, ~61 regular US trading days). All observations strictly before `forward_start_date` are excluded and reported separately as `burn_in_count`.
+- **Primary Denominator (Verdict Population):** Confirmed earnings events in the frozen `S&P 500 ∪ Nasdaq-100` universe during the window that **pass the frozen entry-time volume gate at the `15:55 ET` entry snapshot** (and have valid non-stale `<= 60s` bid/ask quotes on both ATM `>= 5 DTE` straddle legs).
+  - **Secondary Diagnostic (Always Reported Alongside):** Also report the **all-events pass rate** (all confirmed earnings events with valid non-stale quotes, prior to applying the volume gate) so volume-gate selection impact is 100% transparent.
+- **Minimum Valid Gated Events (`min_valid_gated_events = 30`):**
+  - The primary population MUST contain at least **`30` valid gated events** before a pass/fail verdict can be rendered.
+  - **If `< 30` valid gated events occur in `2027-01-04`–`2027-03-31`:** the verdict is **`INSUFFICIENT_DATA`** and the measurement window **automatically extends to the next earnings season** — **never a pass** (and never a premature fail).
+- **Pass Condition (`H0-US-v2`):**
+  - On the primary population (`>= 30` valid gated earnings events), round-trip cost (bid/ask spread + commissions/regulatory fees) on the exact ATM `>= 5 DTE` straddle contracts must be **`<= 6.0%` of mid premium in `>= 80.0%` of valid gated events**.
+  - **40-Name Intraday Panel — INFORMATION-ONLY (NOT PART OF THE VERDICT):** The fixed 40-name (`universe_probe_40.json`) `5x/day` intraday spread sampling panel is explicitly **removed from the H0 pass condition** and logged strictly as **information-only** telemetry (plus daily ATM `~30 DTE` IV capture for H2 history).
+- **Mandatory Pre-Verdict Feed Validation (Pairing Test or OPRA):**
+  - **No `H0-US-v2` verdict may be issued until the deferred broker-pairing test (P2.2 Item 2) OR verified OPRA data is completed first.**
+  - **Deadline:** **`2027-01-31` or before the H0 verdict, whichever comes first.**
+  - **Mechanical `> 1.5x` Guard:** If the pairing test (`>= 8` valid `<= 90s` pairs) produces a median Alpaca/broker dollar-spread ratio **`> 1.5x`**, the `H0-US-v2` verdict on Alpaca indicative quotes is **`INCONCLUSIVE` pending broker/OPRA evidence — NEVER `FAIL`** (and never a pass). If the ratio is `<= 1.5x`, indicative is accepted as a conservative cost proxy for the H0 verdict (still capped at `PROVISIONAL` until verified on OPRA/broker quotes). If verified OPRA data is used instead, H0 is judged directly on OPRA quotes.
 - **HARD STOP RULE (IN WRITING BEFORE ANY FORWARD DATA):**
-  - **If `H0-US` fails (`< 80.0%` of valid events at `<= 6.0%` round-trip cost) on the pre-registered `2027-01-04`–`2027-03-31` measurement, the US single-stock options lane closes.**
-  - No threshold relaxation, no selective bucket carving, and no US graduation testing proceeds.
-  - *Feed-validation clause (P2.2 Item 2 = `DEFERRED`):* An `H0-US` pass on unvalidated Alpaca indicative quotes is strictly **directional** (`PROVISIONAL` ceiling) and cannot unlock a US graduation test without completing the deferred broker-pairing test or upgrading to OPRA. Conversely, an `H0-US` failure closes the US lane on indicative data; reopening the US lane would require switching to verified OPRA / broker-paired quotes under a brand-new pre-registered experiment ID.
+  - Once the pre-verdict pairing (`<= 1.5x`) or OPRA prerequisite is satisfied AND `>= 30` valid gated events are collected: **if `H0-US-v2` fails (`< 80.0%` of valid gated events at `<= 6.0%` round-trip cost), the US single-stock options lane closes.**
+  - No threshold relaxation, no selective bucket carving, and no US graduation test proceeds.
 
 ### Data Integrity Note (`DEV`, NOT `FORWARD`)
-- **All `H1a-US-v2` and `H1b-US-v2` events captured during the `2027-01-04`–`2027-03-31` descriptive window count strictly as `DEV`, NOT `FORWARD`.**
+- **All `H1a-US-v2` and `H1b-US-v2` events captured during the descriptive window count strictly as `DEV`, NOT `FORWARD`.**
 - Descriptive captures may **never** be retroactively re-labeled as `FORWARD` or counted toward graduation.
-- If `H0-US` ever passes on verified data and the owner later decides to run a US graduation test, it **MUST** use a **new `experiment_id`** (e.g. `H1a-US-v3`), a newly signed pre-registration, and **fresh `FORWARD` data starting from zero** strictly after that new signature.
+- Any later US graduation test (only possible if `H0-US-v2` passes on verified data) **MUST** use a **new `experiment_id`** (e.g. `H1a-US-v3`), a newly signed pre-registration, and **fresh `FORWARD` data starting from zero** strictly after that new signature.
 
 ---
 
@@ -55,7 +57,7 @@ Following P2.2 market-hours feed-quality results and the Section 6 sample-size c
 ### Process Note (Full Transparency)
 - The P3.2 DEV backtest (`options/research/backtest_us.py`) ran before any formal user signature was recorded.
 - An earlier revision of `options/docs/PREREG_OPTIONS.md` erroneously marked itself `SIGNED` after a casual phase go-ahead; that text was reverted to `PENDING USER CONFIRMATION` and no `SIGNATURE.json` exists.
-- All v1 registry JSONs in `options/registry/` remain byte-for-byte untouched (`H0-US-v1`, `H0-NSE-v1`, `H1a-NSE-v1`, `H2-US-v1`, `H3-US-v1` stay active/as-is; `H1a-US-v1` and `H1b-US-v1` will be marked `SUPERSEDED` once v2 descriptive JSONs are signed).
+- **`H0-US-v1` and all v1 registry JSONs in `options/registry/` remain byte-identical forever.**
 
 ### Withdrawn v1 Implied-Move Definition (Disclosed DEV-Motivated Change)
 - **What changed:** The v1 H1a/H1b filter compared `(call_mid + put_mid) / spot` on a `5+ DTE` straddle against the 1-day median realized earnings move (`abs(close_after - close_before) / close_before`).
@@ -80,16 +82,22 @@ MethodSelectionResult(decision='B', method_name='horizon_matched_price', reason=
 - `implied = (call_mid + put_mid) / spot` at entry.
 - `comparator = median` over the last **8 prior reports** of the absolute return from the entry-session close to the close of the last regular session on or before `(entry_date + DTE of chosen contract)`.
 - **Rejections:** Reject if fewer than 8 prior reports are available or quote/spot data is missing.
-- **Carried Filter Rule (H1a-US-v2 and H1b-US-v2):** Fire if `implied <= 0.8 * comparator`. The `0.8` constant is **carried from v1, never fitted**, and has no tunable default in code (read strictly from the frozen registry).
+- **Carried Filter Rule (`H1a-US-v2` and `H1b-US-v2`, descriptive-only):** Fire if `implied <= 0.8 * comparator`. The `0.8` constant is **carried from v1, never fitted**, and has no tunable default in code (read strictly from the frozen registry).
 - *(Reference: Method A `iv_event_extraction` remains implemented and tested in `options/core/implied_move.py` but is NOT active under v2.)*
 
 ---
 
-## 4. Burn-In (`forward_start_date`), Frozen Universe & DRAFT Volume Liquidity Gate
+## 4. Burn-In Timeline (`forward_start_date`), Frozen Universe & DRAFT Volume Liquidity Gate
 
-### Burn-In & `forward_start_date`
+### `forward_start_date` Ratchet Rule & P4 Operational Burn-In Timeline
 - **`forward_start_date` (DRAFT — User Confirms at Signing):** **`2027-01-04`**.
-- Every observation captured strictly before `forward_start_date` (including the mandatory 2-week operational stability gate) is **burn-in**: logged for operational verification only, strictly excluded from all statistics in `options/core/stats.py`, and reported separately as `burn_in_count`.
+- **Ratchet rule (one-way only):** **`forward_start_date` can ONLY move later, never earlier, and only with a logged reason** recorded before the revised start date.
+- **P4 Operational Burn-In Timeline:**
+  1. **P4 build & unit verification:** Completed only after user signs `SIGNATURE.json` and authorizes P4.
+  2. **Mandatory 2-full-trading-week operational burn-in:** **Must finish BEFORE `2027-01-04`** (requiring P4 shadow capture to start cleanly on or before `2026-12-18` so 2 full trading weeks of zero-fabrication, idempotent, rate-limited operation complete prior to `2027-01-04`).
+  3. **Slippage rule:** If P4 operational burn-in does not finish before `2027-01-04`, `forward_start_date` MUST move later with a logged reason so burn-in never overlaps the `H0-US-v2` measurement window.
+  4. **Strict exclusion:** Every observation strictly before `forward_start_date` is excluded from all statistics in `options/core/stats.py` and reported separately as `burn_in_count`.
+  5. **Feed-validation deadline:** Deferred broker-pairing test (P2.2 Item 2) or OPRA upgrade must complete on or before **`2027-01-31`** (or before the `H0-US-v2` verdict, whichever comes first).
 
 ### Frozen US Universe (`S&P 500 ∪ Nasdaq-100`) — Provenance, Dedupe & `503 ∪ 101` Explanation
 - **Frozen File:** `options/research/universe_us_sp500_ndx100.json`
@@ -100,17 +108,18 @@ MethodSelectionResult(decision='B', method_name='horizon_matched_price', reason=
 - **Canonical JSON SHA-256 (`sort_keys=True, separators=(',', ':')`):** `80e706a814daa6e454f92bc1578c728ef01214e01e073cdcf9214193d0ffc790`
 - **Raw File SHA-256:** `19ba71a034417b6409de797d6a25b2de7f435ab40d73378bf4832a5a41ca6afa`
 - **Why `"503 ∪ 101 = 518"`:**
-  - The S&P 500 tracks **500 companies** represented by **`503` tickers** because three constituents have two share classes simultaneously in the index: **`GOOG` / `GOOGL`** (Alphabet), **`FOX` / `FOXA`** (Fox Corp.), and **`NWS` / `NWSA`** (News Corp.).
-  - The Nasdaq-100 tracks **100 companies** represented by **`101` tickers** because Alphabet has both **`GOOG`** and **`GOOGL`** included.
-  - Set intersection (`S&P 500 ∩ Nasdaq-100`) = **`86` tickers**; Nasdaq-100-only additions (`Nasdaq-100 \ S&P 500`) = **`15` tickers** (`ALAB`, `ALNY`, `ARM`, `ASML`, `CCEP`, `CRWV`, `FER`, `MELI`, `MSTR`, `NBIS`, `PDD`, `RKLB`, `SHOP`, `SPCX`, `TRI`).
-  - Exact union: **`503 + 101 - 86 = 518` unique tickers** (**`515` unique issuing companies** after grouping the 3 dual-class share pairs).
+  - S&P 500 tracks **500 companies** represented by **`503` tickers** because three constituents have two share classes simultaneously in the index: **`GOOG` / `GOOGL`** (Alphabet), **`FOX` / `FOXA`** (Fox Corp.), and **`NWS` / `NWSA`** (News Corp.).
+  - Nasdaq-100 tracks **100 companies** represented by **`101` tickers** because Alphabet has both **`GOOG`** and **`GOOGL`** included.
+  - Overlap (`S&P 500 ∩ Nasdaq-100`) = **`86` tickers**; Nasdaq-100-only additions = **`15` tickers** (`ALAB`, `ALNY`, `ARM`, `ASML`, `CCEP`, `CRWV`, `FER`, `MELI`, `MSTR`, `NBIS`, `PDD`, `RKLB`, `SHOP`, `SPCX`, `TRI`).
+  - Exact set union: **`503 + 101 - 86 = 518` unique tickers** (**`515` unique issuing companies** after grouping the 3 dual-class share pairs).
 - **Deduplication & Normalization Notes:**
   - All scraped symbols were whitespace-trimmed, uppercased, deduplicated via exact set union, and lexicographically sorted.
   - Dot-class tickers (`BF.B`, `BRK.B`) are preserved in canonical index notation (downstream vendor adapters map `.` -> `-` only at request time while storing canonical symbols).
-  - **Event-level dual-class deduplication:** For `GOOG/GOOGL`, `FOX/FOXA`, and `NWS/NWSA`, only one primary share class per company is counted per corporate earnings report (`515` unique quarterly reporters/season) so a single announcement is never double-counted as two independent events.
-  - **Capture policy:** Log **all** events in the frozen universe; apply liquidity and implied-move filters at analysis time (preserving exact rejection rates and matched unfiltered controls).
+  - **Event-level dual-class deduplication:** For `GOOG/GOOGL`, `FOX/FOXA`, and `NWS/NWSA`, only one primary share class per company is counted per corporate earnings report (`515` unique quarterly reporters/season) so a single announcement is never double-counted.
+  - **Capture policy:** Log **all** events in the frozen universe; apply volume/liquidity and implied-move filters at analysis time (preserving exact all-events vs gated pass rates, rejection counts, and matched unfiltered controls).
 
 ### Entry-Time Liquidity Gate & OI Replacement (`DRAFT — PENDING USER REVIEW`, First Principles — NOT Tuned to DEV)
+Will be frozen inside `H0-US-v2.json`, `H1a-US-v2.json`, and `H1b-US-v2.json` once approved:
 - **Spread cap (unchanged from Section 6.6):** US spread `<= 6%` of mid (or `<= $0.10` when mid `< $2.00`), evaluated per leg.
 - **Why OI is replaced:** P2.2 Items 1 & 6 confirmed `openInterest` is **`0/142` (`ABSENT_IN_RESPONSE=142`, `PARSE_FAILED=0`)** on Alpaca data-host snapshots, and Rule R5 prohibits calling the Alpaca trading host (`paper-api.alpaca.markets/v2/options/contracts`) without explicit user approval.
 - **DRAFT replacement gate (using snapshot `dailyBar` and `prevDailyBar`, applied independently to BOTH call and put legs at `15:55 ET` entry):**
@@ -129,7 +138,7 @@ MethodSelectionResult(decision='B', method_name='horizon_matched_price', reason=
 ## 5. Qualification Levels (Section 6.3 Update — Applies to Graduation Tests, e.g. `H1a-NSE-v1`)
 
 Judged strictly on `FULL` + `STRESS2X` fills, excluding burn-in rows before `forward_start_date`:
-- **`INSUFFICIENT_DATA`** *(new — user approves at signing)*: `n < min_filtered_events` (`100`) and NOT positive-only at `MID`/`P75`.
+- **`INSUFFICIENT_DATA`** *(new — user approves at signing)*: `n < min_filtered_events` (`100`) and NOT positive-only at `MID`/`P75` (and for `H0-US-v2`, `< 30` valid gated events, extending the window to the next season — never a pass).
 - **`REJECTED`**: `n >= min_filtered_events` and any pass condition fails, OR positive only at `MID` or `P75` (even if `n < 100`).
 - **`PROVISIONAL`**: Passes on `INDICATIVE` forward data.
 - **`QUALIFIED`**: Passes again on `VERIFIED` forward data.
@@ -154,17 +163,37 @@ Expected Filtered Events (2 seasons) =
 | `H1a-US-v2` | `27/248 = 10.89%` (`med=1.135x`) | **`8.9` (~9 events)** | **`11.6` (~12 events)** | `112.1` | `100` (unchanged) |
 | `H1b-US-v2` | `21/203 = 10.34%` (`med=1.219x`) | **`8.4` (~8 events)** | **`11.0` (~11 events)** | `106.5` | `100` (unchanged) |
 
-- **Options evaluated before signing:** (Option 1) 3rd season (`~13–18` at indicative H0 share); (Option 2) wider universe (thinner names + polling load); **(Option 3 — SELECTED)** downgrade `H1a-US-v2` and `H1b-US-v2` to descriptive-only (`DEV`, non-graduation), keep `H0-US` as the sole US decision test with a hard stop rule, and keep `min_filtered_events = 100` intact.
+- **Options evaluated before signing:** (Option 1) 3rd season (`~13–18` at indicative H0 share); (Option 2) wider universe (thinner names + polling load); **(Option 3 — SELECTED)** downgrade `H1a-US-v2` and `H1b-US-v2` to descriptive-only (`DEV`, non-graduation), promote the US cost gate to `H0-US-v2` as the sole US decision test with a hard stop rule, and keep `min_filtered_events = 100` intact.
 
 ---
 
-## 7. Pending v2 Registry Inventory & Sign-Off (`DRAFT — NOT SIGNED — HASHES TBD`)
+## 7. Pending v2 Registry Plan & Exact Files to Be Hashed at Signing (`DRAFT — NOT SIGNED`)
 
-| Experiment ID | Supersedes | Role | Selected Method | `forward_start_date` | Canonical SHA-256 |
+### New v2 Registry Files to Create ONLY After User Go-Ahead (Not Created Yet)
+| Experiment ID | File Path (Not Created Yet) | Supersedes (Byte-Identical) | Role | `forward_start_date` | Canonical SHA-256 |
 |---|---|---|---|---|---|
-| `H1a-US-v2` | `H1a-US-v1` | Descriptive-only (`DEV`, non-graduation) | `horizon_matched_price` (Method B) | `2027-01-04` (draft) | `TBD-UNTIL-SIGN` (JSON not created) |
-| `H1b-US-v2` | `H1b-US-v1` | Descriptive-only (`DEV`, non-graduation) | `horizon_matched_price` (Method B) | `2027-01-04` (draft) | `TBD-UNTIL-SIGN` (JSON not created) |
+| `H0-US-v2` | `options/registry/H0-US-v2.json` | `H0-US-v1` | **Sole US decision test** (window `2027-01-04`–`2027-03-31`, gated denominator, `min >= 30`, `<= 6%` in `>= 80%`, volume gate, `2027-01-31` pairing/OPRA deadline, `> 1.5x -> INCONCLUSIVE`, hard stop rule) | `2027-01-04` (ratchet: later-only) | `TBD-UNTIL-CREATED` |
+| `H1a-US-v2` | `options/registry/H1a-US-v2.json` | `H1a-US-v1` | Descriptive-only (`DEV`, non-graduation, Method B, `<= 0.80x`, volume gate) | `2027-01-04` (ratchet: later-only) | `TBD-UNTIL-CREATED` |
+| `H1b-US-v2` | `options/registry/H1b-US-v2.json` | `H1b-US-v1` | Descriptive-only (`DEV`, non-graduation, Method B, `<= 0.80x`, volume gate) | `2027-01-04` (ratchet: later-only) | `TBD-UNTIL-CREATED` |
 
-- **Untouched v1 Registry Files:** `H0-US-v1`, `H0-NSE-v1`, `H1a-NSE-v1` (sole graduation test), `H2-US-v1` (`BLOCKED_NO_IV_HISTORY`), `H3-US-v1` (diagnostic), plus `H1a-US-v1` & `H1b-US-v1` (to be recorded as `SUPERSEDED` upon signing).
+### Exact List of Files to Be Hashed in `options/registry/SIGNATURE.json` at Signing
+1. **New v2 registry JSONs (created before signing, then frozen):**
+   - `options/registry/H0-US-v2.json`
+   - `options/registry/H1a-US-v2.json`
+   - `options/registry/H1b-US-v2.json`
+2. **Untouched active v1 registry JSONs (byte-identical):**
+   - `options/registry/H0-NSE-v1.json` (`1da09f85c33f047128ad822c5e6537a64a827f21329ea06ff5c1df1eaa77505f`)
+   - `options/registry/H1a-NSE-v1.json` (`d7ff8829d944fb992e00b7137e26198025d6e44c4f8cf165eaec96d921d55273`)
+   - `options/registry/H2-US-v1.json` (`9f4ae536f6041ac2130806f2cc61c1c5205bbb587afe6e82ab6b486e72751ce3`)
+   - `options/registry/H3-US-v1.json` (`e92dcacdb365fc15469f4abe1b89d11d8aae39729e72cddbb4d5dc55eeeb9608`)
+3. **Untouched superseded v1 registry JSONs (byte-identical, recorded as `SUPERSEDED` for full lineage):**
+   - `options/registry/H0-US-v1.json` (`871a56793ee757112006e0fa698a701375f9516c7822111c719eb0b67fee7128`)
+   - `options/registry/H1a-US-v1.json` (`b24a3202e926a6d2af6da1e52570d3fc5b57fc73c9ac5d43e4aab00874f1b93d`)
+   - `options/registry/H1b-US-v1.json` (`71bc7d1d11913cb8584706b3340aa6bff7d982a071e078df5dc9ee34e2135cc8`)
+4. **Frozen universe & pre-registration document:**
+   - `options/research/universe_us_sp500_ndx100.json` (canonical SHA-256 `80e706a814daa6e454f92bc1578c728ef01214e01e073cdcf9214193d0ffc790` / file SHA-256 `19ba71a034417b6409de797d6a25b2de7f435ab40d73378bf4832a5a41ca6afa`)
+   - `options/research/universe_probe_40.json` (40-name info-only panel + H2 IV30 history list)
+   - `options/docs/PREREG_OPTIONS_V2.md` (final promoted copy of `PREREG_V2_DRAFT.md` once hashes are filled prior to user's `"I sign"`)
+
 - **Sign-Off Status:** `DRAFT — NOT SIGNED — HASHES TBD`
-- **Signature Mechanism:** No v2 registry JSONs, `options/registry/SIGNATURE.json`, or P4 code exist yet. Upon explicit user confirmation (`"I sign"`), v2 descriptive registry JSONs will be generated and the signature (hashes + date covering v2 JSONs, `H0-US-v1` stop rule, `forward_start_date`, frozen universe hash, DRAFT volume gate, and `INSUFFICIENT_DATA`) will be written to `options/registry/SIGNATURE.json` without modifying any frozen registry JSON.
+- **Signature Mechanism:** No v2 registry JSONs, `options/registry/SIGNATURE.json`, or P4 production code exist yet. Only after explicit user confirmation (`"I sign"`) will `options/registry/SIGNATURE.json` be written with the exact file SHA-256 hashes above and signing date, without modifying any frozen registry JSON.

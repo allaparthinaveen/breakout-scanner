@@ -363,7 +363,7 @@ def test_item2_deferred_disclosure_universe_freeze_and_prereg_blanks_completed()
     assert canonical_sha in prereg_v2
     assert canonical_sha in p4_spec
 
-    # 3. Verbatim selector result, DRAFT volume gate, Option 3 scope, H0 stop rule, integrity note, and universe provenance
+    # 3. Verbatim selector result, DRAFT volume gate, Option 3 + H0-US-v2 contract, integrity note, and universe provenance
     assert "MethodSelectionResult(decision='B', method_name='horizon_matched_price'" in prereg_v2
     assert "66/76" in prereg_v2
     assert "DRAFT — PENDING USER REVIEW" in prereg_v2
@@ -371,7 +371,15 @@ def test_item2_deferred_disclosure_universe_freeze_and_prereg_blanks_completed()
     assert "curr_session_vol >= 200" in prereg_v2
     assert "min_filtered_events = 100" in prereg_v2
     assert "Option 3" in prereg_v2
-    assert "Sole US decision test" in prereg_v2 or "sole US decision test" in prereg_v2
+    assert "H0-US-v2" in prereg_v2
+    assert "byte-identical" in prereg_v2
+    assert "min_valid_gated_events = 30" in prereg_v2
+    assert "all-events pass rate" in prereg_v2
+    assert "2027-01-31" in prereg_v2
+    assert "INCONCLUSIVE" in prereg_v2 and "NEVER `FAIL`" in prereg_v2
+    assert "can ONLY move later" in prereg_v2
+    assert "Must finish BEFORE `2027-01-04`" in prereg_v2
+    assert "INFORMATION-ONLY (NOT PART OF THE VERDICT)" in prereg_v2
     assert "the US single-stock options lane closes" in prereg_v2
     assert "2027-01-04" in prereg_v2 and "2027-03-31" in prereg_v2
     assert "DEV`, NOT `FORWARD`" in prereg_v2
