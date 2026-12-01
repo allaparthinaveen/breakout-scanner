@@ -9,8 +9,9 @@ from options.core.ledger import load_frozen_registry
 
 REGISTRY_DIR = Path(__file__).resolve().parents[1] / "registry"
 PREREG_PATH = Path(__file__).resolve().parents[1] / "docs" / "PREREG_OPTIONS.md"
+PREREG_V2_PATH = Path(__file__).resolve().parents[1] / "docs" / "PREREG_OPTIONS_V2.md"
 
-EXPECTED_EXPERIMENTS = {
+EXPECTED_V1_EXPERIMENTS = {
     "H0-US-v1",
     "H0-NSE-v1",
     "H1a-US-v1",
@@ -19,6 +20,14 @@ EXPECTED_EXPERIMENTS = {
     "H2-US-v1",
     "H3-US-v1",
 }
+
+EXPECTED_V2_EXPERIMENTS = {
+    "H0-US-v2",
+    "H1a-US-v2",
+    "H1b-US-v2",
+}
+
+EXPECTED_EXPERIMENTS = EXPECTED_V1_EXPERIMENTS | EXPECTED_V2_EXPERIMENTS
 
 EXPECTED_GRADUATION_TESTS = {
     "H1a-US-v1",
@@ -69,17 +78,25 @@ def test_all_frozen_registry_files_exist_and_verify_sha256() -> None:
 
 
 def test_prereg_doc_references_every_frozen_hash_and_indicative_limitation() -> None:
-    text = PREREG_PATH.read_text(encoding="utf-8")
-    assert "INDICATIVE DATA LIMITATION" in text
-    assert "INSUFFICIENT_DATA" in text
-    assert "PROVISIONAL" in text
-    assert "QUALIFIED" in text
-    assert "PENDING USER CONFIRMATION" in text
-    assert "SIGNATURE.json" in text
+    text_v1 = PREREG_PATH.read_text(encoding="utf-8")
+    assert "INDICATIVE DATA LIMITATION" in text_v1
+    assert "INSUFFICIENT_DATA" in text_v1
+    assert "PROVISIONAL" in text_v1
+    assert "QUALIFIED" in text_v1
+    assert "PENDING USER CONFIRMATION" in text_v1
+    assert "SIGNATURE.json" in text_v1
+
+    text_v2 = PREREG_V2_PATH.read_text(encoding="utf-8")
+    assert "PENDING USER SIGNATURE" in text_v2
+    assert "SIGNATURE.json" in text_v2
 
     for path in sorted(REGISTRY_DIR.glob("*.json")):
         if path.name == "SIGNATURE.json":
             continue
         reg = load_frozen_registry(path)
-        assert reg.experiment_id in text
-        assert reg.sha256 in text
+        if reg.experiment_id in EXPECTED_V1_EXPERIMENTS:
+            assert reg.experiment_id in text_v1
+            assert reg.sha256 in text_v1
+        if reg.experiment_id in EXPECTED_V2_EXPERIMENTS:
+            assert reg.experiment_id in text_v2
+            assert reg.sha256 in text_v2
