@@ -143,7 +143,7 @@ venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes opti
 | P2.2 Item | Status | Evidence / Blocker |
 |---|---|---|
 | 1. AAPL ATM 5+DTE & ~30DTE raw dump | `PASS` | contracts=4, keys={'top_level_keys': ['dailyBar', 'greeks', 'impliedVolatility', 'latestQuote', 'latestTrade', 'minuteBar', 'prevDailyBar'], 'latest_quote_keys': ['ap', 'as', 'ax', 'bp', 'bs', 'bx', 'c', 't'], 'greeks_keys': ['delta', 'gamma', 'rho', 'theta', 'vega']}, diag={'iv': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'greeks': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'open_interest': {'PRESENT': 0, 'ABSENT_IN_RESPONSE': 4, 'PARSE_FAILED': 0}} |
-| 2. Broker quote comparison (10 contracts) | `BLOCKED` | Missing options/var/broker_quotes.json; user must supply 10 same-minute broker quotes |
+| 2. Broker quote comparison (10 contracts) | `DEFERRED` | **DEFERRED (not passed).** Standing disclosure: Alpaca indicative spreads are unvalidated against broker quotes, results are directional only, and the pairing test (or OPRA) is mandatory before any result is called more than directional, before any `QUALIFIED` consideration, and before any real-money discussion. `--pair-interactive` / `--summary` tooling kept; bad `pairs.jsonl` and stale batch captures quarantined in `options/var/quarantine/`. |
 | 3. 40-name universe feed quality (RESEARCH ONLY) | `PASS` | contracts=142, spread_p50=0.19801980198019808, age_p50=3.881901s, selector=B (Pre+post sane IV share 86.84% (66/76) < 95.0%) |
 | 4. Rate limit (throttled + 220-call burst + max batch) | `PASS` | max_symbols=100, burst={'status': 'SKIPPED (pass --run-burst to execute 220-call 429 burst)'} |
 | 5. Upcoming 14d earnings CSV + IR spot-check | `BLOCKED` | CSV written to options/var/upcoming_earnings_14d.csv (5 events); awaiting user IR spot-check of 20 reports |
@@ -155,6 +155,12 @@ venv/bin/python -m options.research.probe_p2_2_live --write --broker-quotes opti
 - Field diagnostics (`PRESENT` / `ABSENT_IN_RESPONSE` / `PARSE_FAILED`): `{'iv': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'greeks': {'PRESENT': 4, 'ABSENT_IN_RESPONSE': 0, 'PARSE_FAILED': 0}, 'open_interest': {'PRESENT': 0, 'ABSENT_IN_RESPONSE': 4, 'PARSE_FAILED': 0}}`
 - Quote/trade sanity: `{'checked_trades': 4, 'inside_quote_count': 4, 'near_quote_count': 4, 'outside_quote_count': 0, 'missing_trade_or_quote_count': 0, 'timestamp_progression': {'common_symbols': 0, 'advanced': 0, 'unchanged': 0, 'regressed': 0, 'missing_ts': 0}}`
 - Open interest status: `BLOCKED_NO_OI_IN_SNAPSHOTS (trading host NOT called per R5; ask user)`
+
+### P2.2 Detail — Item 2: Broker Quote Comparison — `DEFERRED` (Not Passed)
+> **STANDING DISCLOSURE:** Alpaca indicative spreads are unvalidated against broker quotes, results are directional only, and the pairing test (or OPRA) is mandatory before any result is called more than directional, before any `QUALIFIED` consideration, and before any real-money discussion.
+
+- Interactive pairing tooling (`--pair-interactive` and `--summary` in `options/research/probe_p2_2_live.py`) and the pre-written `<= 90s` / `>= 8 valid pairs` / `<= 1.5x` mechanical rules remain intact for future execution.
+- Earlier corrupted/stale local captures (`pairs.jsonl` with repeated placeholder bids/asks and >90s-offset Batch 1a captures) are quarantined in `options/var/quarantine/` and excluded from all evaluations.
 
 ### P2.2 Detail — Item 3: 40-Name Universe Feed Quality (RESEARCH ONLY — NOT PASS/FAIL)
 - Total ATM contracts collected: `142` | Overall spread p50: `19.8%` | Overall quote age p50: `3.88s`

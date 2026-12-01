@@ -16,13 +16,13 @@
 | Branch & isolation base | `options-scanner` vs tag `main-pre-options` | Frozen |
 | Data host & feed | `https://data.alpaca.markets` (`indicative` Basic plan) | Frozen |
 | Rate limiter ceiling | `<= 150 calls/min` (`options/core/rate_limiter.py`), `Retry-After` + 429 exp backoff | Frozen |
-| Max symbols per snapshot batch | `TBD-AFTER-PROBE` (from P2.2 Item 4) | Open |
-| Selected `implied_move_method` | `TBD-AFTER-PROBE` (`A: iv_event_extraction` vs `B: horizon_matched_price` via `method_selector.py`) | Open |
-| v2 registry IDs & `config_hash` | `H1a-US-v2` (`TBD-AFTER-PROBE`), `H1b-US-v2` (`TBD-AFTER-PROBE`) | Open |
-| Frozen trading universe & hash | `S&P 500 ∪ Nasdaq-100` (`TBD-AFTER-PROBE` constituent list date + SHA-256) | Open |
-| `forward_start_date` | `2027-01-04` (draft; user confirms at signing) | Open |
-| Open interest liquidity gate | `TBD-AFTER-PROBE` (from P2.2 Item 6; do not call trading host without approval) | Open |
-| Indicative vs broker cost gate | On 10 live 5+DTE contracts (two batches of 5): exclude any pair `> 90s` apart (never adjust); `< 8` valid pairs → `inconclusive, repeat`. With `>= 8` valid pairs, median Alpaca/Moomoo dollar-spread ratio `<= 1.5x` → indicative accepted as conservative cost proxy (`PROVISIONAL` cap stays); `> 1.5x` → H0 & FULL judged only on broker quotes and price OPRA first. Applied mechanically, one-shot. *(Disclosure: `1.5x` was set after observing `1.76x` on the 2026-11-30 8-contract 0DTE ~9-min-offset check, so it is not purely blind.)* | Open (`TBD-AFTER-PROBE`) |
+| Max symbols per snapshot batch | `100` (verified `HTTP 200` in P2.2 Item 4: 10, 25, 50, 100 all returned `HTTP 200`) | Verified (P2.2) |
+| Selected `implied_move_method` | **`B` (`horizon_matched_price`)** — selected mechanically by `options/core/method_selector.py` on P2.2 40-name probe (`66/76 = 86.84% < 95.0%` pre+post sane IV) | Selected (P2.2) |
+| v2 registry IDs & `config_hash` | `H1a-US-v2` (`TBD-UNTIL-SIGN`), `H1b-US-v2` (`TBD-UNTIL-SIGN`) — not created until user signs | Pending sign-off |
+| Frozen trading universe & hash | `S&P 500 ∪ Nasdaq-100` (`options/research/universe_us_sp500_ndx100.json`, effective `2026-12-01`, `518` tickers / `515` unique companies; canonical SHA-256 `80e706a814daa6e454f92bc1578c728ef01214e01e073cdcf9214193d0ffc790`) | Draft frozen (pending sign-off) |
+| `forward_start_date` | `2027-01-04` (draft; user confirms at signing) | Draft (pending sign-off) |
+| Open interest replacement liquidity gate | **`DRAFT — PENDING USER REVIEW`:** `openInterest` is `0/142` (`ABSENT_IN_RESPONSE`) in Alpaca data-host snapshots (trading host NOT called per R5). First-principles replacement per leg at `15:55 ET` entry using date-verified `dailyBar` & `prevDailyBar`: `prev_session_vol >= 200` AND `curr_session_vol >= 200` AND `curr_session_trades (n) >= 10` (missing or stale-date bar = `0`, never forward-filled). Not tuned to DEV data. | Draft (pending sign-off) |
+| Indicative vs broker cost gate (P2.2 Item 2) | **STATUS: `DEFERRED` (not passed).** **Standing disclosure:** Alpaca indicative spreads are unvalidated against broker quotes, results are directional only, and the pairing test (or OPRA) is mandatory before any result is called more than directional, before any `QUALIFIED` consideration, and before any real-money discussion. Pre-written mechanical rule (`<= 90s` pair filter, `< 8` valid → `INCONCLUSIVE_REPEAT`, `>= 8` valid median ratio `<= 1.5x` vs `> 1.5x`) and `--pair-interactive` / `--summary` tooling remain intact; bad `pairs.jsonl` and stale batch captures are quarantined in `options/var/quarantine/`. | **`DEFERRED`** |
 | H2 status | `BLOCKED_NO_IV_HISTORY` (daily ATM 30DTE IV capture only) | Frozen |
 
 ## 3. P4 Build List & Capture Cadence

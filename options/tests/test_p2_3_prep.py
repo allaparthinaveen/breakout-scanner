@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -323,5 +325,53 @@ def test_p2_3_prep_docs_and_no_premature_v2_registry_or_signature() -> None:
     assert "implied_move_method" in p4_spec
 
     # Hard limits: NO SIGNATURE.json and NO v2 registry JSON created yet
+    assert not (REGISTRY_DIR / "SIGNATURE.json").exists()
+    assert list(REGISTRY_DIR.glob("*v2*.json")) == []
+
+
+def test_item2_deferred_disclosure_universe_freeze_and_prereg_blanks_completed() -> None:
+    research_dir = Path(__file__).resolve().parents[1] / "research"
+    universe_path = research_dir / "universe_us_sp500_ndx100.json"
+    assert universe_path.is_file()
+
+    payload = json.loads(universe_path.read_text(encoding="utf-8"))
+    assert payload["effective_date"] == "2026-12-01"
+    assert payload["counts"]["sp500"] == 503
+    assert payload["counts"]["nasdaq100"] == 101
+    assert payload["counts"]["union"] == 518
+    assert len(payload["tickers"]) == 518
+    assert payload["tickers"] == sorted(set(payload["tickers"]))
+
+    canonical_sha = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    prereg_v2 = (DOCS_DIR / "PREREG_V2_DRAFT.md").read_text(encoding="utf-8")
+    p4_spec = (DOCS_DIR / "P4_SPEC.md").read_text(encoding="utf-8")
+    addendum = (DOCS_DIR / "PLAN_V3_1_ADDENDUM.md").read_text(encoding="utf-8")
+    probe_doc = (DOCS_DIR / "ALPACA_PROBE.md").read_text(encoding="utf-8")
+
+    # 1. Item 2 DEFERRED + standing disclosure present in all 3 required docs
+    for doc_text in (probe_doc, addendum, p4_spec):
+        assert "DEFERRED" in doc_text
+        assert "unvalidated against broker quotes" in doc_text
+        assert "directional only" in doc_text
+        assert "QUALIFIED" in doc_text
+        assert "real-money" in doc_text
+
+    # 2. Frozen universe hash matches PREREG_V2_DRAFT and P4_SPEC
+    assert canonical_sha in prereg_v2
+    assert canonical_sha in p4_spec
+
+    # 3. Verbatim selector result, DRAFT volume gate, and sample-size options in PREREG_V2_DRAFT
+    assert "MethodSelectionResult(decision='B', method_name='horizon_matched_price'" in prereg_v2
+    assert "66/76" in prereg_v2
+    assert "DRAFT — PENDING USER REVIEW" in prereg_v2
+    assert "prev_session_vol >= 200" in prereg_v2
+    assert "curr_session_vol >= 200" in prereg_v2
+    assert "min_filtered_events = 100" in prereg_v2
+    assert "Option 1" in prereg_v2 and "Option 2" in prereg_v2 and "Option 3" in prereg_v2
+
+    # 4. Still no v2 registry JSONs or SIGNATURE.json
     assert not (REGISTRY_DIR / "SIGNATURE.json").exists()
     assert list(REGISTRY_DIR.glob("*v2*.json")) == []
