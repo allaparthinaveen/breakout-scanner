@@ -252,30 +252,36 @@ def _default_tick_size(mid_price: float) -> float:
 
 
 BROKER_SPREAD_RATIO_MAX: float = 1.5
-BROKER_MIN_SAME_MINUTE_CONTRACTS: int = 10
+BROKER_MIN_VALID_PAIRS: int = 8
+BROKER_MAX_PAIR_TIME_DIFF_SEC: float = 90.0
 
 
 def classify_broker_spread_gate(
     *,
     median_spread_ratio: float | None,
-    matched_contracts: int,
+    valid_pairs: int,
     max_ratio: float = BROKER_SPREAD_RATIO_MAX,
-    min_contracts: int = BROKER_MIN_SAME_MINUTE_CONTRACTS,
+    min_valid_pairs: int = BROKER_MIN_VALID_PAIRS,
 ) -> dict[str, Any]:
-    """Mechanical P2.2 Item 2 decision rule on the 10 same-minute 5+DTE contracts.
+    """Mechanical P2.2 Item 2 decision rule on same-minute 5+DTE contracts.
+
+    Pre-written rules:
+    - Exclude any pair with |alpaca_ts - broker_ts| > 90s (never adjust).
+    - If fewer than 8 valid pairs remain -> 'INCONCLUSIVE_REPEAT' (not pass/fail).
+    - If >= 8 valid pairs and median dollar-spread ratio <= 1.5x -> conservative proxy accepted.
+    - If >= 8 valid pairs and median dollar-spread ratio > 1.5x -> rejected for costs; price OPRA.
 
     Disclosure: the 1.5x threshold was chosen after observing 1.76x on the
     2026-11-30 8-contract 0DTE check (~9 min offset), so it is not purely blind.
-    The 10-contract same-minute 5+DTE sample is the real one-shot test; apply
-    mechanically with no re-running to improve the number.
     """
-    if median_spread_ratio is None or matched_contracts < min_contracts:
+    if median_spread_ratio is None or valid_pairs < min_valid_pairs:
         return {
-            "decision": "UNDECIDED",
+            "decision": "INCONCLUSIVE_REPEAT",
             "reason": (
-                f"Need at least {min_contracts} matched same-minute 5+DTE contracts "
-                f"(got {matched_contracts})"
+                f"inconclusive, repeat: only {valid_pairs} valid pair(s) within "
+                f"{int(BROKER_MAX_PAIR_TIME_DIFF_SEC)}s (minimum required: {min_valid_pairs})"
             ),
+            "valid_pairs": valid_pairs,
             "median_spread_ratio": median_spread_ratio,
             "threshold": max_ratio,
         }
@@ -283,18 +289,20 @@ def classify_broker_spread_gate(
         return {
             "decision": "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY",
             "reason": (
-                f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x <= {max_ratio:.1f}x; "
-                "indicative accepted as conservative cost proxy (PROVISIONAL cap stays)."
+                f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x <= {max_ratio:.1f}x "
+                f"across {valid_pairs} valid pairs; indicative accepted as conservative cost proxy (PROVISIONAL cap stays)."
             ),
+            "valid_pairs": valid_pairs,
             "median_spread_ratio": median_spread_ratio,
             "threshold": max_ratio,
         }
     return {
         "decision": "INDICATIVE_REJECTED_FOR_COSTS",
         "reason": (
-            f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x > {max_ratio:.1f}x; "
-            "judge H0 and FULL fills only on broker-quote samples and price OPRA before going further."
+            f"Median Alpaca/broker dollar-spread ratio {median_spread_ratio:.2f}x > {max_ratio:.1f}x "
+            f"across {valid_pairs} valid pairs; judge H0 and FULL fills only on broker-quote samples and price OPRA before going further."
         ),
+        "valid_pairs": valid_pairs,
         "median_spread_ratio": median_spread_ratio,
         "threshold": max_ratio,
     }
@@ -303,12 +311,16 @@ def classify_broker_spread_gate(
 def evaluate_broker_quotes_p2_2(
     broker_rows: Sequence[Mapping[str, Any]],
     indicative_quotes: Mapping[str, Mapping[str, Any]],
+    *,
+    max_ts_diff_sec: float | None = BROKER_MAX_PAIR_TIME_DIFF_SEC,
 ) -> dict[str, Any]:
-    """P2.2 Item 2: bid/ask/mid/spread% diffs, median spread ratio, and >1-tick outside share."""
+    """P2.2 Item 2: bid/ask/mid/spread% diffs, median spread ratio, >1-tick share, 90s pair filter."""
     details: list[dict[str, Any]] = []
     ratios: list[float] = []
     outside_gt_1_tick = 0
     matched = 0
+    valid_pairs = 0
+    excluded_ts_pairs = 0
 
     for row in broker_rows:
         sym = str(row["symbol"])
@@ -323,12 +335,17 @@ def evaluate_broker_quotes_p2_2(
         ind = indicative_quotes.get(sym, {})
         i_bid = float(ind["bid"]) if ind.get("bid") is not None else None
         i_ask = float(ind["ask"]) if ind.get("ask") is not None else None
+        a_ts = str(ind.get("alpaca_ts_et") or ind.get("alpaca_ts") or "")
 
         if i_bid is None or i_ask is None:
             details.append(
                 {
                     "symbol": sym,
                     "broker_ts_et": b_ts,
+                    "alpaca_ts": a_ts or None,
+                    "ts_diff_sec": None,
+                    "valid_pair": False,
+                    "exclusion_reason": "missing_indicative_quote",
                     "matched": False,
                     "bid_diff": None,
                     "ask_diff": None,
@@ -341,6 +358,16 @@ def evaluate_broker_quotes_p2_2(
             continue
 
         matched += 1
+        ts_diff_sec: float | None = None
+        excluded_reason: str | None = None
+        if max_ts_diff_sec is not None and b_ts and a_ts:
+            dt_b = datetime.fromisoformat(b_ts.replace("Z", "+00:00"))
+            dt_a = datetime.fromisoformat(a_ts.replace("Z", "+00:00"))
+            ts_diff_sec = abs((dt_a - dt_b).total_seconds())
+            if ts_diff_sec > max_ts_diff_sec:
+                excluded_reason = f"timestamp_diff_gt_{int(max_ts_diff_sec)}s"
+                excluded_ts_pairs += 1
+
         i_mid = (i_bid + i_ask) / 2.0
         i_spread = i_ask - i_bid
         i_spread_pct = (i_spread / i_mid) if i_mid > 0 else None
@@ -353,20 +380,24 @@ def evaluate_broker_quotes_p2_2(
             else None
         )
         ratio = (i_spread / b_spread) if b_spread > 0 else None
-        if ratio is not None:
-            ratios.append(ratio)
-
-        # Indicative quote strictly outside broker quote by > 1 tick on either side
-        # (indicative bid lower than broker bid - tick, OR indicative ask higher than broker ask + tick,
-        # OR absolute deviation > tick on either side)
         outside = (abs(bid_diff) > tick + 1e-9) or (abs(ask_diff) > tick + 1e-9)
-        if outside:
-            outside_gt_1_tick += 1
+
+        is_valid = excluded_reason is None
+        if is_valid:
+            valid_pairs += 1
+            if ratio is not None:
+                ratios.append(ratio)
+            if outside:
+                outside_gt_1_tick += 1
 
         details.append(
             {
                 "symbol": sym,
                 "broker_ts_et": b_ts,
+                "alpaca_ts": a_ts or None,
+                "ts_diff_sec": ts_diff_sec,
+                "valid_pair": is_valid,
+                "exclusion_reason": excluded_reason,
                 "matched": True,
                 "bid_diff": bid_diff,
                 "ask_diff": ask_diff,
@@ -382,14 +413,16 @@ def evaluate_broker_quotes_p2_2(
     med_ratio = percentile(ratios, 0.50) if ratios else None
     gate = classify_broker_spread_gate(
         median_spread_ratio=med_ratio,
-        matched_contracts=matched,
+        valid_pairs=valid_pairs,
     )
     return {
-        "status": "PASS" if matched == len(broker_rows) and matched > 0 else "FAIL",
+        "status": "PASS" if matched == len(broker_rows) and valid_pairs > 0 else "FAIL",
         "contracts_supplied": len(broker_rows),
         "matched_indicative": matched,
+        "valid_pairs": valid_pairs,
+        "excluded_stale_pairs": excluded_ts_pairs,
         "median_spread_ratio": med_ratio,
-        "share_outside_by_gt_1_tick": (outside_gt_1_tick / matched) if matched > 0 else None,
+        "share_outside_by_gt_1_tick": (outside_gt_1_tick / valid_pairs) if valid_pairs > 0 else None,
         "spread_ratio_decision": gate,
         "rows": details,
     }
@@ -895,17 +928,20 @@ def render_p2_2_markdown_section(report: Mapping[str, Any]) -> str:
                 "",
                 "### P2.2 Detail — Item 2: Broker vs Alpaca Indicative Comparison",
                 f"- Matched: `{item2['matched_indicative']}/{item2['contracts_supplied']}` | "
+                f"Valid pairs (<=90s): `{item2.get('valid_pairs', 0)}/{item2['contracts_supplied']}` "
+                f"(excluded >90s: `{item2.get('excluded_stale_pairs', 0)}`) | "
                 f"Median spread ratio (ind/broker): `{_fmt_num(item2.get('median_spread_ratio'), 'x')}` | "
                 f"Share outside by >1 tick: `{_fmt_rate(item2.get('share_outside_by_gt_1_tick'))}`",
                 f"- Mechanical `1.5x` decision rule: **`{gate.get('decision', 'UNDECIDED')}`** — {gate.get('reason', '')}",
                 "",
-                "| Symbol | Bid Diff | Ask Diff | Mid Diff | Spread% Diff | Spread Ratio | Outside >1 Tick |",
-                "|---|---:|---:|---:|---:|---:|---|",
+                "| Symbol | Δt (s) | Valid | Bid Diff | Ask Diff | Mid Diff | Spread% Diff | Spread Ratio | Outside >1 Tick |",
+                "|---|---:|---|---:|---:|---:|---:|---:|---|",
             ]
         )
         for r in item2["rows"]:
             lines.append(
-                f"| `{r['symbol']}` | {_fmt_num(r.get('bid_diff'))} | {_fmt_num(r.get('ask_diff'))} | "
+                f"| `{r['symbol']}` | {_fmt_num(r.get('ts_diff_sec'), 's')} | `{r.get('valid_pair')}` | "
+                f"{_fmt_num(r.get('bid_diff'))} | {_fmt_num(r.get('ask_diff'))} | "
                 f"{_fmt_num(r.get('mid_diff'))} | {_fmt_rate(r.get('spread_pct_diff'))} | "
                 f"{_fmt_num(r.get('spread_ratio'), 'x')} | `{r.get('outside_by_gt_1_tick')}` |"
             )
@@ -1073,6 +1109,7 @@ def run_p2_2_probe(
         else:
             b_rows = json.loads(broker_quotes_path.read_text(encoding="utf-8"))
             syms = [str(r["symbol"]) for r in b_rows]
+            req_et = datetime.now(US_TZ)
             resp = throttled.get(
                 f"{PROD_DATA_HOST}/v1beta1/options/quotes/latest",
                 headers=_alpaca_headers(cfg),
@@ -1085,14 +1122,22 @@ def run_p2_2_probe(
                         ind_map[str(s)] = {
                             "bid": q.get("bp", q.get("bid_price")),
                             "ask": q.get("ap", q.get("ask_price")),
+                            "alpaca_ts_et": req_et.isoformat(),
                         }
             item2 = evaluate_broker_quotes_p2_2(b_rows, ind_map)
             details["item2_broker"] = item2
+            gate_dec = (item2.get("spread_ratio_decision") or {}).get("decision")
             matrix.append(
                 {
                     "item": "2. Broker quote comparison (10 contracts)",
                     "status": item2["status"],
-                    "evidence": f"matched={item2['matched_indicative']}/{item2['contracts_supplied']}, median_spread_ratio={item2['median_spread_ratio']}, outside_gt_1_tick={item2['share_outside_by_gt_1_tick']}",
+                    "evidence": (
+                        f"valid_pairs={item2['valid_pairs']}/{item2['contracts_supplied']} "
+                        f"(excluded_gt_90s={item2['excluded_stale_pairs']}), "
+                        f"median_spread_ratio={item2['median_spread_ratio']}, "
+                        f"outside_gt_1_tick={item2['share_outside_by_gt_1_tick']}, "
+                        f"decision={gate_dec}"
+                    ),
                 }
             )
 
@@ -1278,6 +1323,7 @@ def run_broker_only_same_minute(
                 ind_map[str(s)] = {
                     "bid": q.get("bp", q.get("bid_price")),
                     "ask": q.get("ap", q.get("ask_price")),
+                    "alpaca_ts_et": req_et.isoformat(),
                 }
     res = evaluate_broker_quotes_p2_2(b_rows, ind_map)
     res["alpaca_fetched_et"] = req_et.isoformat()

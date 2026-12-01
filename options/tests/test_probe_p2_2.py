@@ -266,19 +266,35 @@ def test_per_call_quote_age_pre_post_pairs_and_10_symbol_picker() -> None:
 
 
 def test_broker_spread_ratio_1_5x_mechanical_decision_rule() -> None:
-    # <= 1.5x on 10 contracts -> conservative proxy accepted (PROVISIONAL cap stays)
-    ok_boundary = classify_broker_spread_gate(median_spread_ratio=1.50, matched_contracts=10)
+    # <= 1.5x on >= 8 valid pairs -> conservative proxy accepted (PROVISIONAL cap stays)
+    ok_boundary = classify_broker_spread_gate(median_spread_ratio=1.50, valid_pairs=8)
     assert ok_boundary["decision"] == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY"
 
-    ok_low = classify_broker_spread_gate(median_spread_ratio=1.20, matched_contracts=10)
+    ok_low = classify_broker_spread_gate(median_spread_ratio=1.20, valid_pairs=10)
     assert ok_low["decision"] == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY"
 
-    # > 1.5x on 10 contracts -> rejected for H0 & FULL, price OPRA
-    rej = classify_broker_spread_gate(median_spread_ratio=1.51, matched_contracts=10)
+    # > 1.5x on >= 8 valid pairs -> rejected for H0 & FULL, price OPRA
+    rej = classify_broker_spread_gate(median_spread_ratio=1.51, valid_pairs=9)
     assert rej["decision"] == "INDICATIVE_REJECTED_FOR_COSTS"
     assert "OPRA" in rej["reason"]
 
-    # Fewer than 10 matched contracts -> UNDECIDED (never defaults)
-    short = classify_broker_spread_gate(median_spread_ratio=1.10, matched_contracts=8)
-    assert short["decision"] == "UNDECIDED"
-    assert classify_broker_spread_gate(median_spread_ratio=None, matched_contracts=10)["decision"] == "UNDECIDED"
+    # Fewer than 8 valid pairs -> INCONCLUSIVE_REPEAT (never pass/fail)
+    short = classify_broker_spread_gate(median_spread_ratio=1.10, valid_pairs=7)
+    assert short["decision"] == "INCONCLUSIVE_REPEAT"
+    assert "inconclusive, repeat" in short["reason"]
+    assert classify_broker_spread_gate(median_spread_ratio=None, valid_pairs=10)["decision"] == "INCONCLUSIVE_REPEAT"
+
+    # Pairs > 90 seconds apart are excluded cleanly without adjusting
+    b_rows = [
+        {"symbol": "FRESH", "broker_bid": 4.00, "broker_ask": 4.10, "broker_ts_et": "2026-12-01T10:00:00-05:00"},
+        {"symbol": "STALE", "broker_bid": 4.00, "broker_ask": 4.10, "broker_ts_et": "2026-12-01T10:00:00-05:00"},
+    ]
+    ind = {
+        "FRESH": {"bid": 3.98, "ask": 4.12, "alpaca_ts_et": "2026-12-01T10:01:00-05:00"},  # 60s <= 90s -> valid
+        "STALE": {"bid": 3.50, "ask": 4.50, "alpaca_ts_et": "2026-12-01T10:02:00-05:00"},  # 120s > 90s -> excluded
+    }
+    res = evaluate_broker_quotes_p2_2(b_rows, ind)
+    assert res["valid_pairs"] == 1
+    assert res["excluded_stale_pairs"] == 1
+    assert res["median_spread_ratio"] == pytest.approx(1.4)  # only FRESH used; STALE excluded
+    assert res["spread_ratio_decision"]["decision"] == "INCONCLUSIVE_REPEAT"

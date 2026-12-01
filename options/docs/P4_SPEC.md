@@ -22,7 +22,7 @@
 | Frozen trading universe & hash | `S&P 500 ∪ Nasdaq-100` (`TBD-AFTER-PROBE` constituent list date + SHA-256) | Open |
 | `forward_start_date` | `2027-01-04` (draft; user confirms at signing) | Open |
 | Open interest liquidity gate | `TBD-AFTER-PROBE` (from P2.2 Item 6; do not call trading host without approval) | Open |
-| Indicative vs broker cost gate | Median Alpaca/Moomoo dollar-spread ratio on 10 same-minute 5+DTE contracts: `<= 1.5x` → indicative accepted as conservative cost proxy (`PROVISIONAL` cap stays); `> 1.5x` → H0 & FULL judged only on broker quotes and price OPRA first. Applied mechanically, one-shot (no re-running). *(Disclosure: `1.5x` was set after observing `1.76x` on the 2026-11-30 8-contract 0DTE ~9-min-offset check, so it is not purely blind; tomorrow's 10-contract same-minute 5+DTE capture is the real test.)* | Open (`TBD-AFTER-PROBE`) |
+| Indicative vs broker cost gate | On 10 live 5+DTE contracts (two batches of 5): exclude any pair `> 90s` apart (never adjust); `< 8` valid pairs → `inconclusive, repeat`. With `>= 8` valid pairs, median Alpaca/Moomoo dollar-spread ratio `<= 1.5x` → indicative accepted as conservative cost proxy (`PROVISIONAL` cap stays); `> 1.5x` → H0 & FULL judged only on broker quotes and price OPRA first. Applied mechanically, one-shot. *(Disclosure: `1.5x` was set after observing `1.76x` on the 2026-11-30 8-contract 0DTE ~9-min-offset check, so it is not purely blind.)* | Open (`TBD-AFTER-PROBE`) |
 | H2 status | `BLOCKED_NO_IV_HISTORY` (daily ATM 30DTE IV capture only) | Frozen |
 
 ## 3. P4 Build List & Capture Cadence
