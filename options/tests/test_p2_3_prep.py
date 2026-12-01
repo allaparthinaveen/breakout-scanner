@@ -363,14 +363,22 @@ def test_item2_deferred_disclosure_universe_freeze_and_prereg_blanks_completed()
     assert canonical_sha in prereg_v2
     assert canonical_sha in p4_spec
 
-    # 3. Verbatim selector result, DRAFT volume gate, and sample-size options in PREREG_V2_DRAFT
+    # 3. Verbatim selector result, DRAFT volume gate, Option 3 scope, H0 stop rule, integrity note, and universe provenance
     assert "MethodSelectionResult(decision='B', method_name='horizon_matched_price'" in prereg_v2
     assert "66/76" in prereg_v2
     assert "DRAFT — PENDING USER REVIEW" in prereg_v2
     assert "prev_session_vol >= 200" in prereg_v2
     assert "curr_session_vol >= 200" in prereg_v2
     assert "min_filtered_events = 100" in prereg_v2
-    assert "Option 1" in prereg_v2 and "Option 2" in prereg_v2 and "Option 3" in prereg_v2
+    assert "Option 3" in prereg_v2
+    assert "Sole US decision test" in prereg_v2 or "sole US decision test" in prereg_v2
+    assert "the US single-stock options lane closes" in prereg_v2
+    assert "2027-01-04" in prereg_v2 and "2027-03-31" in prereg_v2
+    assert "DEV`, NOT `FORWARD`" in prereg_v2
+    assert "H1a-NSE-v1" in prereg_v2 and "only graduation test" in prereg_v2
+    assert "2026-12-01T16:20:07+00:00" in prereg_v2
+    assert "503 + 101 - 86 = 518" in prereg_v2
+    assert "GOOG" in prereg_v2 and "FOX" in prereg_v2 and "NWS" in prereg_v2
 
     # 4. Still no v2 registry JSONs or SIGNATURE.json
     assert not (REGISTRY_DIR / "SIGNATURE.json").exists()
