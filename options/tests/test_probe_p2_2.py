@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -16,20 +17,26 @@ from options.core.types import EarningsTiming
 from options.research.probe_alpaca import HttpResponse
 from options.research.probe_p2_2_live import (
     DEFAULT_UNIVERSE_40_PATH,
+    capture_interactive_pair,
     classify_broker_spread_gate,
     evaluate_broker_quotes_p2_2,
     evaluate_earnings_spot_check,
     extract_pre_post_atm_pairs,
     extract_raw_key_names,
+    format_pairs_summary,
+    is_pair_valid,
     is_us_probe_window,
     load_universe_40,
+    parse_interactive_pair_line,
     parse_occ_symbol,
     pick_10_broker_symbols,
     probe_max_symbols_per_snapshot_call,
     render_p2_2_markdown_section,
     run_item5_upcoming_earnings_csv,
     run_p2_2_probe,
+    run_pair_interactive,
     select_atm_straddles,
+    summarize_pairs_jsonl,
     summarize_universe_40_snapshots,
     update_probe_doc_with_p2_2,
 )
@@ -298,3 +305,202 @@ def test_broker_spread_ratio_1_5x_mechanical_decision_rule() -> None:
     assert res["excluded_stale_pairs"] == 1
     assert res["median_spread_ratio"] == pytest.approx(1.4)  # only FRESH used; STALE excluded
     assert res["spread_ratio_decision"]["decision"] == "INCONCLUSIVE_REPEAT"
+
+
+def test_parse_interactive_pair_line_valid_and_malformed() -> None:
+    sym, bid, ask = parse_interactive_pair_line("nvda261207c00149000 10.40 10.50")
+    assert sym == "NVDA261207C00149000"
+    assert bid == pytest.approx(10.40)
+    assert ask == pytest.approx(10.50)
+
+    # Reject malformed lines: bid > ask, missing numbers, non-numeric, negative/zero, extra tokens
+    for bad in (
+        "NVDA261207C00149000 10.50 10.40",  # bid > ask
+        "NVDA261207C00149000 10.40",        # missing ask
+        "NVDA261207C00149000",              # missing both
+        "NVDA261207C00149000 abc 10.50",    # non-numeric
+        "NVDA261207C00149000 10.40 10.50 extra",
+        "NVDA261207C00149000 -1.0 1.0",     # negative bid
+        "NVDA261207C00149000 0.0 0.0",      # zero ask
+        "NVDA261207C00149000 nan 1.0",      # NaN
+    ):
+        with pytest.raises(ValueError):
+            parse_interactive_pair_line(bad)
+
+
+def test_interactive_pair_loop_appends_jsonl_and_enforces_90s_validity(tmp_path: Path) -> None:
+    seen_urls: list[str] = []
+
+    class SnapshotStub:
+        def get(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            params: Mapping[str, str] | None = None,
+            timeout_sec: float = 15.0,
+        ) -> HttpResponse:
+            seen_urls.append(url)
+            sym = (params or {}).get("symbols", "")
+            return HttpResponse(
+                url=url,
+                status=200,
+                json_body={
+                    "snapshots": {
+                        sym: {
+                            "latestQuote": {
+                                "bp": 10.38,
+                                "ap": 10.52,
+                                "bs": 20,
+                                "as": 15,
+                                "t": "2026-12-01T15:35:00Z",
+                            },
+                            "impliedVolatility": 0.65,
+                        }
+                    }
+                },
+            )
+
+    # 90-second validity boundary checks
+    assert is_pair_valid(gap_sec=0.5, alpaca_bid=1.0, alpaca_ask=1.1) == (True, None)
+    assert is_pair_valid(gap_sec=90.0, alpaca_bid=1.0, alpaca_ask=1.1) == (True, None)
+    assert is_pair_valid(gap_sec=90.1, alpaca_bid=1.0, alpaca_ask=1.1) == (False, "gap_gt_90s")
+    assert is_pair_valid(gap_sec=1.0, alpaca_bid=None, alpaca_ask=1.1) == (False, "missing_indicative_quote")
+
+    t0 = datetime(2026, 12, 1, 15, 35, 5, tzinfo=UTC)
+    # 2 rejected lines (1 Enter timestamp each) + 1 valid line (Enter + Alpaca request 0.4s later)
+    ticks = iter([t0, t0, t0, t0 + timedelta(seconds=0.4)])
+    pairs_file = tmp_path / "pairs.jsonl"
+    flags = load_flags(env={"OPTIONS_ALPACA_KEY_ID": "PK1", "OPTIONS_ALPACA_SECRET": "SEC1"})
+    in_buf = io.StringIO(
+        "BAD_LINE 10.50 10.40\n"
+        "MISSING_NUM 10.40\n"
+        "NVDA261207C00149000 10.40 10.50\n"
+        "q\n"
+    )
+    out_buf = io.StringIO()
+
+    recs = run_pair_interactive(
+        pairs_path=pairs_file,
+        flags=flags,
+        http_client=SnapshotStub(),
+        input_stream=in_buf,
+        output_stream=out_buf,
+        now_fn=lambda: next(ticks),
+    )
+    assert len(recs) == 1
+    assert len(seen_urls) == 1
+    assert seen_urls[0].startswith("https://data.alpaca.markets/v1beta1/options/snapshots")
+    output_text = out_buf.getvalue()
+    assert output_text.count("REJECTED:") == 2
+    assert "[VALID] NVDA261207C00149000" in output_text
+
+    # Only the 1 valid parsed line was appended to pairs.jsonl
+    lines = pairs_file.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    saved = json.loads(lines[0])
+    assert saved["valid"] is True
+    assert saved["gap_sec"] == pytest.approx(0.4)
+    assert saved["quote_age_sec"] == pytest.approx(5.4)
+    assert saved["alpaca_iv"] == pytest.approx(0.65)
+    assert saved["spread_ratio"] == pytest.approx(0.14 / 0.10)
+
+    # Verify capture_interactive_pair marks >90s gap as INVALID
+    stale_rec = capture_interactive_pair(
+        symbol="NVDA261207C00149000",
+        moomoo_bid=10.40,
+        moomoo_ask=10.50,
+        moomoo_ts_et=t0.astimezone(US_TZ),
+        client=SnapshotStub(),
+        flags=flags,
+        now_fn=lambda: t0 + timedelta(seconds=95.0),
+    )
+    assert stale_rec["valid"] is False
+    assert stale_rec["exclusion_reason"] == "gap_gt_90s"
+
+
+def _write_pairs_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def _make_pair_row(symbol: str, ratio: float, *, gap_sec: float = 0.5) -> dict[str, Any]:
+    m_bid, m_ask = 10.00, 10.10  # $0.10 spread
+    a_spr = 0.10 * ratio
+    a_bid = 10.05 - a_spr / 2.0
+    a_ask = 10.05 + a_spr / 2.0
+    return {
+        "symbol": symbol,
+        "moomoo_bid": m_bid,
+        "moomoo_ask": m_ask,
+        "moomoo_spread": 0.10,
+        "moomoo_ts_et": "2026-12-01T10:35:00-05:00",
+        "alpaca_req_ts_et": "2026-12-01T10:35:01-05:00",
+        "alpaca_req_ts_utc": "2026-12-01T15:35:01+00:00",
+        "alpaca_quote_ts_utc": "2026-12-01T15:35:00Z",
+        "quote_age_sec": 1.0,
+        "gap_sec": gap_sec,
+        "alpaca_bid": a_bid,
+        "alpaca_ask": a_ask,
+        "alpaca_spread": a_spr,
+        "alpaca_iv": 0.40,
+        "spread_ratio": ratio,
+        "valid": gap_sec <= 90.0,
+        "exclusion_reason": None if gap_sec <= 90.0 else "gap_gt_90s",
+    }
+
+
+def test_summary_verdicts_and_info_only_bucket_breakdown(tmp_path: Path) -> None:
+    symbols_10 = [
+        "NVDA261207C00149000",   # mega_cap
+        "AAPL261207C00355000",   # mega_cap
+        "MSFT261207C00495000",   # mega_cap
+        "AMZN261207C00257500",   # mega_cap
+        "DPZ261218C00350000",    # mid_cap
+        "ULTA261211C00652500",   # mid_cap
+        "DKS261211C00155000",    # mid_cap
+        "ACHR261211C00003000",   # small_cap
+        "UPST261211C00017500",   # small_cap
+        "JOBY261211C00004000",   # small_cap
+    ]
+
+    # 1) < 8 valid pairs (7 valid + 2 stale >90s) -> INCONCLUSIVE_REPEAT
+    p_short = tmp_path / "short.jsonl"
+    rows_short = [_make_pair_row(s, 1.10) for s in symbols_10[:7]] + [
+        _make_pair_row(symbols_10[7], 1.05, gap_sec=120.0),
+        _make_pair_row(symbols_10[8], 1.05, gap_sec=95.0),
+    ]
+    _write_pairs_jsonl(p_short, rows_short)
+    s_short = summarize_pairs_jsonl(p_short)
+    assert s_short["valid_pairs"] == 7
+    assert s_short["excluded_pairs"] == 2
+    assert s_short["decision"] == "INCONCLUSIVE_REPEAT"
+    rendered_short = format_pairs_summary(s_short)
+    assert "INCONCLUSIVE_REPEAT" in rendered_short
+
+    # 2) >= 8 valid pairs & median <= 1.5x (exact 1.50x boundary) -> accepted conservative proxy
+    p_pass = tmp_path / "pass.jsonl"
+    ratios_pass = [1.20, 1.30, 1.40, 1.50, 1.50, 1.50, 1.50, 1.60, 1.70, 1.80]
+    _write_pairs_jsonl(p_pass, [_make_pair_row(s, r) for s, r in zip(symbols_10, ratios_pass)])
+    s_pass = summarize_pairs_jsonl(p_pass)
+    assert s_pass["valid_pairs"] == 10
+    assert s_pass["median_spread_ratio"] == pytest.approx(1.50)
+    assert s_pass["decision"] == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY"
+    assert "PROVISIONAL cap stays" in s_pass["verdict_text"]
+    assert s_pass["bucket_breakdown_info_only"]["mega_cap"]["valid_pairs"] == 4
+    assert s_pass["bucket_breakdown_info_only"]["mid_cap"]["valid_pairs"] == 3
+    assert s_pass["bucket_breakdown_info_only"]["small_cap"]["valid_pairs"] == 3
+    rendered_pass = format_pairs_summary(s_pass)
+    assert "INFORMATION ONLY — NOT USED FOR VERDICT" in rendered_pass
+    assert "indicative accepted as conservative cost proxy" in rendered_pass
+
+    # 3) >= 8 valid pairs & median > 1.5x -> rejected for costs, price OPRA
+    p_fail = tmp_path / "fail.jsonl"
+    ratios_fail = [1.40, 1.55, 1.60, 1.65, 1.70, 1.75, 1.80, 1.90, 2.00, 2.10]
+    _write_pairs_jsonl(p_fail, [_make_pair_row(s, r) for s, r in zip(symbols_10, ratios_fail)])
+    s_fail = summarize_pairs_jsonl(p_fail)
+    assert s_fail["valid_pairs"] == 10
+    assert s_fail["median_spread_ratio"] == pytest.approx(1.725)
+    assert s_fail["decision"] == "INDICATIVE_REJECTED_FOR_COSTS"
+    assert "price OPRA" in s_fail["verdict_text"]
+    rendered_fail = format_pairs_summary(s_fail)
+    assert "H0 and FULL judged on broker-quote samples only; price OPRA" in rendered_fail

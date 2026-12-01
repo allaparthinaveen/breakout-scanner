@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -52,6 +54,7 @@ UTC = timezone.utc
 
 DEFAULT_UNIVERSE_40_PATH = Path("options/research/universe_probe_40.json")
 DEFAULT_BROKER_QUOTES_PATH = Path("options/var/broker_quotes.json")
+DEFAULT_PAIRS_JSONL_PATH = Path("options/var/pairs.jsonl")
 DEFAULT_UPCOMING_EARNINGS_CSV = Path("options/var/upcoming_earnings_14d.csv")
 
 US_PROBE_WINDOW_START = time(9, 45)
@@ -1330,10 +1333,413 @@ def run_broker_only_same_minute(
     return res
 
 
+def parse_interactive_pair_line(line: str) -> tuple[str, float, float]:
+    """Parse ``SYMBOL BID ASK`` input line; raise ``ValueError`` on malformed input."""
+    tokens = line.strip().split()
+    if len(tokens) != 3:
+        raise ValueError(
+            "Malformed line: expected 'SYMBOL BID ASK' (e.g. NVDA261207C00149000 10.40 10.50)"
+        )
+    symbol = tokens[0].strip().upper()
+    if not symbol or not symbol.isalnum():
+        raise ValueError(f"Malformed line: invalid symbol '{tokens[0]}'")
+    try:
+        bid = float(tokens[1])
+        ask = float(tokens[2])
+    except ValueError as exc:
+        raise ValueError("Malformed line: bid and ask must be valid numbers") from exc
+    if not (math.isfinite(bid) and math.isfinite(ask)):
+        raise ValueError("Malformed line: bid and ask must be finite numbers")
+    if bid < 0.0 or ask <= 0.0:
+        raise ValueError("Malformed line: bid must be >= 0 and ask must be > 0")
+    if bid > ask:
+        raise ValueError(f"Malformed line: bid ({bid}) > ask ({ask})")
+    return symbol, bid, ask
+
+
+def is_pair_valid(
+    *,
+    gap_sec: float | None,
+    alpaca_bid: float | None,
+    alpaca_ask: float | None,
+    max_gap_sec: float = BROKER_MAX_PAIR_TIME_DIFF_SEC,
+) -> tuple[bool, str | None]:
+    """Mechanical 90-second validity rule for interactive moomoo/Alpaca pairs."""
+    if alpaca_bid is None or alpaca_ask is None:
+        return False, "missing_indicative_quote"
+    if gap_sec is None:
+        return False, "missing_gap_sec"
+    if gap_sec > max_gap_sec:
+        return False, f"gap_gt_{int(max_gap_sec)}s"
+    return True, None
+
+
+def capture_interactive_pair(
+    *,
+    symbol: str,
+    moomoo_bid: float,
+    moomoo_ask: float,
+    moomoo_ts_et: datetime,
+    client: ReadOnlyHttpClient,
+    flags: OptionsFlags,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Fetch Alpaca indicative snapshot immediately for one symbol and compute pair metrics."""
+    clock = now_fn or (lambda: datetime.now(UTC))
+    req_utc = clock().astimezone(UTC)
+    req_et = req_utc.astimezone(US_TZ)
+
+    resp = client.get(
+        f"{PROD_DATA_HOST}/v1beta1/options/snapshots",
+        headers=_alpaca_headers(flags),
+        params={"symbols": symbol, "feed": "indicative"},
+    )
+    snaps = _extract_snapshots_map(resp.json_body)
+    snap = snaps.get(symbol, {})
+    lq = snap.get("latestQuote") or snap.get("latest_quote") or {}
+    if not isinstance(lq, Mapping):
+        lq = {}
+
+    alpaca_bid, _ = _parse_numeric_field(lq, ("bp", "bid_price"))
+    alpaca_ask, _ = _parse_numeric_field(lq, ("ap", "ask_price"))
+    alpaca_bid_size, _ = _parse_numeric_field(lq, ("bs", "bid_size"))
+    alpaca_ask_size, _ = _parse_numeric_field(lq, ("as", "ask_size"))
+    alpaca_iv, _ = _parse_numeric_field(snap, ("impliedVolatility", "implied_volatility"))
+
+    quote_ts_raw = lq.get("t", lq.get("timestamp"))
+    quote_age_sec: float | None = None
+    if quote_ts_raw:
+        quote_dt = datetime.fromisoformat(str(quote_ts_raw).replace("Z", "+00:00")).astimezone(UTC)
+        quote_age_sec = (req_utc - quote_dt).total_seconds()
+
+    gap_sec = abs((req_utc - moomoo_ts_et.astimezone(UTC)).total_seconds())
+    moomoo_spread = moomoo_ask - moomoo_bid
+    alpaca_spread = (
+        (alpaca_ask - alpaca_bid)
+        if (alpaca_bid is not None and alpaca_ask is not None)
+        else None
+    )
+    spread_ratio = (
+        (alpaca_spread / moomoo_spread)
+        if (moomoo_spread > 0.0 and alpaca_spread is not None)
+        else None
+    )
+    valid, exclusion_reason = is_pair_valid(
+        gap_sec=gap_sec,
+        alpaca_bid=alpaca_bid,
+        alpaca_ask=alpaca_ask,
+    )
+
+    return {
+        "symbol": symbol,
+        "moomoo_bid": moomoo_bid,
+        "moomoo_ask": moomoo_ask,
+        "moomoo_spread": moomoo_spread,
+        "moomoo_ts_et": moomoo_ts_et.astimezone(US_TZ).isoformat(timespec="seconds"),
+        "alpaca_req_ts_et": req_et.isoformat(timespec="seconds"),
+        "alpaca_req_ts_utc": req_utc.isoformat(),
+        "alpaca_quote_ts_utc": str(quote_ts_raw) if quote_ts_raw else None,
+        "quote_age_sec": quote_age_sec,
+        "gap_sec": gap_sec,
+        "alpaca_bid": alpaca_bid,
+        "alpaca_ask": alpaca_ask,
+        "alpaca_bid_size": alpaca_bid_size,
+        "alpaca_ask_size": alpaca_ask_size,
+        "alpaca_spread": alpaca_spread,
+        "alpaca_iv": alpaca_iv,
+        "spread_ratio": spread_ratio,
+        "valid": valid,
+        "exclusion_reason": exclusion_reason,
+        "http_status": resp.status,
+        "error": resp.error,
+    }
+
+
+def run_pair_interactive(
+    *,
+    pairs_path: Path = DEFAULT_PAIRS_JSONL_PATH,
+    flags: OptionsFlags | None = None,
+    http_client: ReadOnlyHttpClient | None = None,
+    input_stream: Any = None,
+    output_stream: Any = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> list[dict[str, Any]]:
+    """Interactive loop: read ``SYMBOL BID ASK``, fetch Alpaca immediately, append to JSONL."""
+    cfg = flags or load_flags()
+    verify_startup_safety(cfg)
+    if not (cfg.alpaca_key_id and cfg.alpaca_secret):
+        raise RuntimeError("Missing OPTIONS_ALPACA_KEY_ID / OPTIONS_ALPACA_SECRET")
+
+    raw_client = http_client or UrllibReadOnlyClient()
+    throttled = RateLimitedHttpClient(
+        raw_client, limiter=SlidingWindowRateLimiter(max_calls_per_minute=150)
+    )
+    in_io = input_stream if input_stream is not None else sys.stdin
+    out_io = output_stream if output_stream is not None else sys.stdout
+    clock = now_fn or (lambda: datetime.now(UTC))
+    is_tty = bool(hasattr(in_io, "isatty") and in_io.isatty())
+
+    if is_tty:
+        out_io.write(
+            "Interactive pairing ready (data host only). Enter: SYMBOL BID ASK  ('q' or Ctrl-D to quit)\n"
+        )
+        out_io.flush()
+
+    recorded: list[dict[str, Any]] = []
+    while True:
+        if is_tty:
+            out_io.write("> ")
+            out_io.flush()
+        raw_line = in_io.readline()
+        if raw_line == "":
+            break
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.lower() in {"q", "quit", "exit"}:
+            break
+
+        # Record local ET time with seconds immediately upon Enter
+        moomoo_ts_et = clock().astimezone(US_TZ)
+        try:
+            symbol, moomoo_bid, moomoo_ask = parse_interactive_pair_line(stripped)
+        except ValueError as exc:
+            out_io.write(f"REJECTED: {exc}\n")
+            out_io.flush()
+            continue
+
+        rec = capture_interactive_pair(
+            symbol=symbol,
+            moomoo_bid=moomoo_bid,
+            moomoo_ask=moomoo_ask,
+            moomoo_ts_et=moomoo_ts_et,
+            client=throttled,
+            flags=cfg,
+            now_fn=clock,
+        )
+        pairs_path.parent.mkdir(parents=True, exist_ok=True)
+        with pairs_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+        recorded.append(rec)
+
+        status_lbl = "VALID" if rec["valid"] else f"INVALID ({rec['exclusion_reason']})"
+        a_ba = (
+            f"{rec['alpaca_bid']:.2f}/{rec['alpaca_ask']:.2f}"
+            if (rec["alpaca_bid"] is not None and rec["alpaca_ask"] is not None)
+            else "N/A"
+        )
+        iv_s = f"{rec['alpaca_iv']:.4f}" if rec["alpaca_iv"] is not None else "N/A"
+        ratio_s = f"{rec['spread_ratio']:.2f}x" if rec["spread_ratio"] is not None else "N/A"
+        age_s = f"{rec['quote_age_sec']:.2f}s" if rec["quote_age_sec"] is not None else "N/A"
+        a_spr_s = f"${rec['alpaca_spread']:.2f}" if rec["alpaca_spread"] is not None else "N/A"
+        out_io.write(
+            f"[{status_lbl}] {rec['symbol']} | "
+            f"moomoo={rec['moomoo_bid']:.2f}/{rec['moomoo_ask']:.2f} (${rec['moomoo_spread']:.2f}) | "
+            f"alpaca={a_ba} ({a_spr_s}) | "
+            f"IV={iv_s} | req_et={rec['alpaca_req_ts_et']} | quote_ts={rec['alpaca_quote_ts_utc']} | "
+            f"age={age_s} | gap={rec['gap_sec']:.2f}s | ratio={ratio_s}\n"
+        )
+        out_io.flush()
+    return recorded
+
+
+def _ticker_to_bucket_map(universe_path: Path = DEFAULT_UNIVERSE_40_PATH) -> dict[str, str]:
+    if not universe_path.is_file():
+        return {}
+    buckets = load_universe_40(universe_path)
+    out: dict[str, str] = {}
+    for bk, tickers in buckets.items():
+        for t in tickers:
+            out[t.upper()] = bk
+    return out
+
+
+def summarize_pairs_jsonl(
+    pairs_path: Path = DEFAULT_PAIRS_JSONL_PATH,
+    *,
+    universe_path: Path = DEFAULT_UNIVERSE_40_PATH,
+    max_gap_sec: float = BROKER_MAX_PAIR_TIME_DIFF_SEC,
+) -> dict[str, Any]:
+    """Mechanically summarize recorded pairs in ``pairs.jsonl`` using the pre-written rules."""
+    bucket_lookup = _ticker_to_bucket_map(universe_path)
+    rows: list[dict[str, Any]] = []
+    if pairs_path.is_file():
+        for raw_line in pairs_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+
+    evaluated_rows: list[dict[str, Any]] = []
+    valid_ratios: list[float] = []
+    valid_pairs = 0
+    excluded_pairs = 0
+    bucket_ratios: dict[str, list[float]] = {"mega_cap": [], "mid_cap": [], "small_cap": []}
+    bucket_valid_counts: dict[str, int] = {"mega_cap": 0, "mid_cap": 0, "small_cap": 0}
+
+    for rec in rows:
+        sym = str(rec.get("symbol", ""))
+        parsed = parse_occ_symbol(sym)
+        underlying = parsed[0].upper() if parsed is not None else sym.upper()
+        bucket = bucket_lookup.get(underlying, "other")
+
+        m_bid = rec.get("moomoo_bid")
+        m_ask = rec.get("moomoo_ask")
+        a_bid = rec.get("alpaca_bid")
+        a_ask = rec.get("alpaca_ask")
+
+        gap_sec = rec.get("gap_sec")
+        if gap_sec is None and rec.get("moomoo_ts_et") and rec.get("alpaca_req_ts_utc"):
+            dt_m = datetime.fromisoformat(str(rec["moomoo_ts_et"]).replace("Z", "+00:00")).astimezone(UTC)
+            dt_a = datetime.fromisoformat(str(rec["alpaca_req_ts_utc"]).replace("Z", "+00:00")).astimezone(UTC)
+            gap_sec = abs((dt_a - dt_m).total_seconds())
+        gap_val = float(gap_sec) if gap_sec is not None else None
+
+        valid, excl_reason = is_pair_valid(
+            gap_sec=gap_val,
+            alpaca_bid=float(a_bid) if a_bid is not None else None,
+            alpaca_ask=float(a_ask) if a_ask is not None else None,
+            max_gap_sec=max_gap_sec,
+        )
+
+        m_spr = (
+            float(m_ask) - float(m_bid)
+            if (m_bid is not None and m_ask is not None)
+            else None
+        )
+        a_spr = (
+            float(a_ask) - float(a_bid)
+            if (a_bid is not None and a_ask is not None)
+            else None
+        )
+        ratio = rec.get("spread_ratio")
+        if ratio is None and m_spr is not None and m_spr > 0.0 and a_spr is not None:
+            ratio = a_spr / m_spr
+        ratio_val = float(ratio) if ratio is not None else None
+
+        if valid:
+            valid_pairs += 1
+            bucket_valid_counts[bucket] = bucket_valid_counts.get(bucket, 0) + 1
+            if ratio_val is not None:
+                valid_ratios.append(ratio_val)
+                bucket_ratios.setdefault(bucket, []).append(ratio_val)
+        else:
+            excluded_pairs += 1
+
+        evaluated_rows.append(
+            {
+                **rec,
+                "bucket": bucket,
+                "gap_sec": gap_val,
+                "moomoo_spread": m_spr,
+                "alpaca_spread": a_spr,
+                "spread_ratio": ratio_val,
+                "valid": valid,
+                "exclusion_reason": excl_reason,
+            }
+        )
+
+    valid_ratios.sort()
+    med_ratio = percentile(valid_ratios, 0.50) if valid_ratios else None
+    gate = classify_broker_spread_gate(
+        median_spread_ratio=med_ratio,
+        valid_pairs=valid_pairs,
+    )
+    decision = gate["decision"]
+    if decision == "INCONCLUSIVE_REPEAT":
+        verdict_text = "INCONCLUSIVE_REPEAT (fewer than 8 valid pairs)"
+    elif decision == "INDICATIVE_ACCEPTED_AS_CONSERVATIVE_PROXY":
+        verdict_text = "indicative accepted as conservative cost proxy (PROVISIONAL cap stays)"
+    else:
+        verdict_text = (
+            "indicative not trusted for costs; H0 and FULL judged on broker-quote samples only; price OPRA"
+        )
+
+    bucket_breakdown: dict[str, dict[str, Any]] = {}
+    for bk in ("mega_cap", "mid_cap", "small_cap"):
+        vals = sorted(bucket_ratios.get(bk, []))
+        bucket_breakdown[bk] = {
+            "valid_pairs": bucket_valid_counts.get(bk, 0),
+            "median_spread_ratio": percentile(vals, 0.50) if vals else None,
+        }
+    if "other" in bucket_valid_counts:
+        vals = sorted(bucket_ratios.get("other", []))
+        bucket_breakdown["other"] = {
+            "valid_pairs": bucket_valid_counts["other"],
+            "median_spread_ratio": percentile(vals, 0.50) if vals else None,
+        }
+
+    return {
+        "pairs_path": str(pairs_path),
+        "total_rows": len(evaluated_rows),
+        "valid_pairs": valid_pairs,
+        "excluded_pairs": excluded_pairs,
+        "median_spread_ratio": med_ratio,
+        "decision": decision,
+        "verdict_text": verdict_text,
+        "gate": gate,
+        "rows": evaluated_rows,
+        "bucket_breakdown_info_only": bucket_breakdown,
+    }
+
+
+def format_pairs_summary(summary: Mapping[str, Any]) -> str:
+    """Render mechanical summary, per-pair table, and info-only bucket breakdown."""
+    lines: list[str] = [
+        "=== P2.2 Broker vs Alpaca Indicative Summary ===",
+        f"Pairs file          : {summary['pairs_path']}",
+        f"Total recorded rows : {summary['total_rows']}",
+        f"Valid pairs (<=90s) : {summary['valid_pairs']} (excluded: {summary['excluded_pairs']})",
+        f"Median spread ratio : {_fmt_num(summary.get('median_spread_ratio'), 'x')} (Alpaca / moomoo)",
+        f"Decision            : {summary['decision']}",
+        f"Verdict             : {summary['verdict_text']}",
+        "",
+        "| Symbol | Bucket | Moomoo Bid/Ask | Alpaca Bid/Ask | Moomoo $Spr | Alpaca $Spr | Ratio | Gap (s) | Quote Age (s) | IV | Valid |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in summary["rows"]:
+        m_ba = (
+            f"{r['moomoo_bid']:.2f}/{r['moomoo_ask']:.2f}"
+            if (r.get("moomoo_bid") is not None and r.get("moomoo_ask") is not None)
+            else "N/A"
+        )
+        a_ba = (
+            f"{r['alpaca_bid']:.2f}/{r['alpaca_ask']:.2f}"
+            if (r.get("alpaca_bid") is not None and r.get("alpaca_ask") is not None)
+            else "N/A"
+        )
+        iv_s = f"{r['alpaca_iv']:.4f}" if r.get("alpaca_iv") is not None else "N/A"
+        valid_s = "VALID" if r["valid"] else f"EXCLUDED ({r.get('exclusion_reason')})"
+        lines.append(
+            f"| `{r['symbol']}` | `{r['bucket']}` | {m_ba} | {a_ba} | "
+            f"{_fmt_num(r.get('moomoo_spread'))} | {_fmt_num(r.get('alpaca_spread'))} | "
+            f"{_fmt_num(r.get('spread_ratio'), 'x')} | {_fmt_num(r.get('gap_sec'), 's')} | "
+            f"{_fmt_num(r.get('quote_age_sec'), 's')} | {iv_s} | {valid_s} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "Bucket Breakdown (INFORMATION ONLY — NOT USED FOR VERDICT):",
+            "| Bucket | Valid Pairs | Median Spread Ratio |",
+            "|---|---:|---:|",
+        ]
+    )
+    for bk, stats in summary["bucket_breakdown_info_only"].items():
+        lines.append(
+            f"| `{bk}` | {stats['valid_pairs']} | {_fmt_num(stats.get('median_spread_ratio'), 'x')} |"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="P2.2 US Market-Hours Live Probe")
     parser.add_argument("--universe", type=Path, default=DEFAULT_UNIVERSE_40_PATH)
     parser.add_argument("--broker-quotes", type=Path, default=DEFAULT_BROKER_QUOTES_PATH)
+    parser.add_argument("--pairs-file", type=Path, default=DEFAULT_PAIRS_JSONL_PATH)
+    parser.add_argument("--pair-interactive", action="store_true", help="Interactive SYMBOL BID ASK live pairing -> pairs.jsonl")
+    parser.add_argument("--summary", action="store_true", help="Print mechanical summary & verdict for pairs.jsonl")
     parser.add_argument("--upcoming-csv", type=Path, default=DEFAULT_UPCOMING_EARNINGS_CSV)
     parser.add_argument("--spot-check-csv", type=Path, default=None)
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
@@ -1344,6 +1750,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--write", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.pair_interactive:
+        run_pair_interactive(pairs_path=args.pairs_file)
+        return 0
+
+    if args.summary:
+        summ = summarize_pairs_jsonl(pairs_path=args.pairs_file, universe_path=args.universe)
+        print(format_pairs_summary(summ))
+        return 0
 
     if args.broker_only:
         res = run_broker_only_same_minute(broker_quotes_path=args.broker_quotes)
