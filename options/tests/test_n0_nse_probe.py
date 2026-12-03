@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -22,10 +23,16 @@ from options.nse.research.probe_nse_broker import (
     NseBrokerCredentials,
     UpstoxDataAdapter,
     evaluate_nse_quote_accuracy_pairs,
+    format_nse_pairs_summary,
     is_nse_market_hours,
+    parse_nse_pair_line,
     render_n0_bakeoff_markdown,
     run_n0_bakeoff,
+    run_nse_pair_interactive,
+    run_nse_session_stability_test,
+    score_nse_stability_report,
     should_escalate_past_upstox,
+    summarize_nse_pairs_jsonl,
 )
 from options.research.probe_alpaca import HttpResponse
 
@@ -332,3 +339,143 @@ def test_nse_paired_accuracy_90s_rule_and_docs_exist() -> None:
     assert "Side-by-Side Comparison Table" in bakeoff_text
     assert "One-Line Verdict per Criterion" in bakeoff_text
     assert "Recommendation" in bakeoff_text
+
+
+# --- 5. Active contract discovery, interactive pairing CLI, and Criterion 7 stability runner ---
+
+
+def test_upstox_contract_discovery_interactive_pairing_and_stability_runner(tmp_path: Path) -> None:
+    # 1. Auto-discovery of real active NIFTY & RELIANCE keys via /v2/option/contract
+    class _DiscoveryStub:
+        def __init__(self) -> None:
+            self.quote_calls = 0
+
+        def get(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            params: Mapping[str, str] | None = None,
+            timeout_sec: float = 15.0,
+        ) -> HttpResponse:
+            if "/v2/option/contract" in url:
+                u = (params or {}).get("instrument_key", "")
+                if "Nifty" in u:
+                    return HttpResponse(
+                        url=url,
+                        status=200,
+                        json_body={
+                            "data": [
+                                {"instrument_type": "CE", "expiry": "2026-12-10", "strike_price": 24000, "instrument_key": "NSE_FO|40001"},
+                                {"instrument_type": "CE", "expiry": "2026-12-10", "strike_price": 24500, "instrument_key": "NSE_FO|40002"},
+                                {"instrument_type": "CE", "expiry": "2026-12-10", "strike_price": 25000, "instrument_key": "NSE_FO|40003"},
+                            ]
+                        },
+                    )
+                return HttpResponse(
+                    url=url,
+                    status=200,
+                    json_body={
+                        "data": [
+                            {"instrument_type": "CE", "expiry": "2026-12-31", "strike_price": 1300, "instrument_key": "NSE_FO|50001"},
+                        ]
+                    },
+                )
+            if "/v2/market-quote/quotes" in url:
+                self.quote_calls += 1
+                # Simulate transient disconnect on poll #2 during stability run, then recover on poll #3
+                if self.quote_calls == 3:
+                    return HttpResponse(url=url, status=503, json_body={}, error="HTTP 503 transient drop")
+                return HttpResponse(
+                    url=url,
+                    status=200,
+                    json_body={
+                        "data": {
+                            "NSE_FO|40002": {
+                                "instrument_token": "NSE_FO|40002",
+                                "timestamp": "2026-12-03T10:30:00+05:30",
+                                "depth": {
+                                    "buy": [{"price": 120.50, "quantity": 75}],
+                                    "sell": [{"price": 121.00, "quantity": 150}],
+                                },
+                            }
+                        }
+                    },
+                )
+            return HttpResponse(url=url, status=200, json_body={})
+
+    stub = _DiscoveryStub()
+    creds = NseBrokerCredentials(upstox_access_token="UP_TOK")
+    flags_on = load_flags(env={"OPTIONS_NSE_ENABLED": "true"})
+
+    adapter = UpstoxDataAdapter(GuardedNseDataHttpClient(stub))
+    idx_k, stk_k, exp_d = adapter.discover_active_option_contracts(
+        creds, as_of_date=date(2026, 12, 3)
+    )
+    assert idx_k == "NSE_FO|40002"
+    assert stk_k == "NSE_FO|50001"
+    assert exp_d == date(2026, 12, 10)
+
+    # 2. Criterion 8 interactive pairing rejects malformed lines & logs valid pairs
+    assert parse_nse_pair_line("NSE_FO|40002 120.50 121.00") == ("NSE_FO|40002", 120.50, 121.00)
+    with pytest.raises(ValueError):
+        parse_nse_pair_line("NSE_FO|40002 121.00 120.50")  # bid > ask
+
+    pairs_file = tmp_path / "nse_pairs_upstox.jsonl"
+    t0 = datetime(2026, 12, 3, 5, 0, 0, tzinfo=timezone.utc)  # 10:30 IST
+    ticks = iter([t0, t0, t0 + timedelta(seconds=0.5)])
+    out_buf = io.StringIO()
+    recs = run_nse_pair_interactive(
+        broker="upstox",
+        pairs_path=pairs_file,
+        flags=flags_on,
+        creds=creds,
+        http_client=stub,
+        input_stream=io.StringIO("BAD 121 120\nNSE_FO|40002 120.50 121.00\nq\n"),
+        output_stream=out_buf,
+        now_fn=lambda: next(ticks),
+    )
+    assert len(recs) == 1
+    assert recs[0]["valid"] is True
+    assert recs[0]["spread_ratio"] == pytest.approx(1.0)
+    assert "REJECTED:" in out_buf.getvalue()
+    summ = summarize_nse_pairs_jsonl(pairs_file)
+    assert summ["valid_pairs"] == 1
+    assert summ["verdict"] == "INCONCLUSIVE_REPEAT"
+    assert "NSE Broker API vs App Paired Accuracy" in format_nse_pairs_summary(summ)
+
+    # 3. Criterion 7 stability runner detects drop on poll #2 and recovery on poll #3
+    clock_state = {"dt": datetime(2026, 12, 3, 4, 30, 0, tzinfo=timezone.utc)}  # 10:00 IST
+
+    def _sleep(sec: float) -> None:
+        clock_state["dt"] = clock_state["dt"] + timedelta(seconds=sec)
+
+    stab_out = tmp_path / "nse_stability_upstox.json"
+    stab = run_nse_session_stability_test(
+        broker="upstox",
+        symbol="NSE_FO|40002",
+        interval_sec=60.0,
+        max_polls=3,
+        out_path=stab_out,
+        flags=flags_on,
+        creds=creds,
+        http_client=stub,
+        now_fn=lambda: clock_state["dt"],
+        sleeper=_sleep,
+    )
+    assert stab_out.is_file()
+    assert stab["total_checks"] == 3
+    assert stab["disconnect_events"] == 1
+    assert stab["recovered_events"] == 1
+    assert stab["unrecovered_drops"] == 0
+    assert stab["max_gap_sec"] == pytest.approx(60.0)
+
+    # Full-session scoring check
+    st_pass, _ = score_nse_stability_report(
+        {"total_checks": 375, "successful_checks": 374, "disconnect_events": 1, "recovered_events": 1, "unrecovered_drops": 0, "max_gap_sec": 60.0, "full_session_covered": True}
+    )
+    assert st_pass == "PASS"
+    st_fail, _ = score_nse_stability_report(
+        {"total_checks": 100, "successful_checks": 98, "disconnect_events": 1, "recovered_events": 0, "unrecovered_drops": 1, "max_gap_sec": 300.0, "full_session_covered": False}
+    )
+    assert st_fail == "FAIL"

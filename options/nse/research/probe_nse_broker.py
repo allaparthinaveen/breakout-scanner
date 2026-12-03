@@ -21,6 +21,7 @@ import json
 import math
 import os
 import sys
+import time as time_mod
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -225,6 +226,26 @@ class NseBrokerAdapter(ABC):
     def credential_env_hint(self) -> str:
         ...
 
+    def discover_active_option_contracts(
+        self,
+        creds: NseBrokerCredentials,
+        *,
+        as_of_date: date,
+        index_underlying: str = "NSE_INDEX|Nifty 50",
+        stock_underlying: str = "NSE_EQ|INE002A01018",
+    ) -> tuple[str | None, str | None, date | None]:
+        """Optional read-only discovery of active (index_opt_key, stock_opt_key, nearest_expiry)."""
+        return None, None, None
+
+    def fetch_single_quote(
+        self,
+        creds: NseBrokerCredentials,
+        symbol: str,
+    ) -> tuple[NormalizedOptionQuote | None, HttpResponse | None]:
+        """Fetch one live top-of-book quote for Criterion 7 stability & Criterion 8 pairing."""
+        quotes, _ = self.probe_live_quotes(creds, index_symbol=symbol, stock_symbol=symbol)
+        return (quotes[0] if quotes else None), None
+
     @abstractmethod
     def probe_live_quotes(
         self,
@@ -289,6 +310,76 @@ class UpstoxDataAdapter(NseBrokerAdapter):
             "Accept": "application/json",
             "Authorization": f"Bearer {creds.upstox_access_token or ''}",
         }
+
+    def discover_active_option_contracts(
+        self,
+        creds: NseBrokerCredentials,
+        *,
+        as_of_date: date,
+        index_underlying: str = "NSE_INDEX|Nifty 50",
+        stock_underlying: str = "NSE_EQ|INE002A01018",
+    ) -> tuple[str | None, str | None, date | None]:
+        """Auto-discover active NIFTY & RELIANCE option instrument keys via GET /v2/option/contract."""
+
+        def _pick_contract(underlying: str) -> tuple[str | None, date | None]:
+            resp = self.client.get(
+                f"{self.BASE_URL}/v2/option/contract",
+                headers=self._headers(creds),
+                params={"instrument_key": underlying},
+            )
+            data = resp.json_body.get("data") if isinstance(resp.json_body, Mapping) else None
+            if not isinstance(data, list) or not data:
+                return None, None
+            cands: list[tuple[date, float, str]] = []
+            for item in data:
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get("instrument_type", "")).upper() != "CE":
+                    continue
+                exp_s = str(item.get("expiry", "")).strip()
+                ik = str(item.get("instrument_key", "")).strip()
+                if not exp_s or not ik:
+                    continue
+                try:
+                    exp_d = date.fromisoformat(exp_s[:10])
+                    st = float(item.get("strike_price", 0.0))
+                except (ValueError, TypeError):
+                    continue
+                if exp_d >= as_of_date:
+                    cands.append((exp_d, st, ik))
+            if not cands:
+                return None, None
+            nearest_exp = min(c[0] for c in cands)
+            same_exp = sorted((c for c in cands if c[0] == nearest_exp), key=lambda x: x[1])
+            mid_item = same_exp[len(same_exp) // 2]
+            return mid_item[2], nearest_exp
+
+        idx_key, idx_exp = _pick_contract(index_underlying)
+        stk_key, _ = _pick_contract(stock_underlying)
+        return idx_key, stk_key, idx_exp
+
+    def fetch_single_quote(
+        self,
+        creds: NseBrokerCredentials,
+        symbol: str,
+    ) -> tuple[NormalizedOptionQuote | None, HttpResponse | None]:
+        resp = self.client.get(
+            f"{self.BASE_URL}/v2/market-quote/quotes",
+            headers=self._headers(creds),
+            params={"instrument_key": symbol},
+        )
+        data = resp.json_body.get("data") if isinstance(resp.json_body, Mapping) else {}
+        if not isinstance(data, Mapping):
+            data = {}
+        by_token = {
+            str(v.get("instrument_token", k)): v
+            for k, v in data.items()
+            if isinstance(v, Mapping)
+        }
+        payload = by_token.get(symbol) or data.get(symbol)
+        if payload is None and len(data) == 1:
+            payload = next(iter(data.values()))
+        return self._parse_upstox_quote(symbol, "option", payload if isinstance(payload, Mapping) else None), resp
 
     @staticmethod
     def _parse_upstox_quote(symbol: str, kind: str, payload: Mapping[str, Any] | None) -> NormalizedOptionQuote:
@@ -949,6 +1040,325 @@ def evaluate_nse_quote_accuracy_pairs(
     }
 
 
+def parse_nse_pair_line(line: str) -> tuple[str, float, float]:
+    """Parse ``INSTRUMENT_KEY APP_BID APP_ASK`` for Criterion 8; raise ValueError if malformed."""
+    tokens = line.strip().split()
+    if len(tokens) != 3:
+        raise ValueError(
+            "Malformed line: expected 'INSTRUMENT_KEY APP_BID APP_ASK' (e.g. NSE_FO|43210 120.50 121.00)"
+        )
+    symbol = tokens[0].strip()
+    if not symbol:
+        raise ValueError("Malformed line: empty instrument key")
+    try:
+        bid = float(tokens[1])
+        ask = float(tokens[2])
+    except ValueError as exc:
+        raise ValueError("Malformed line: bid and ask must be valid numbers") from exc
+    if not (math.isfinite(bid) and math.isfinite(ask)):
+        raise ValueError("Malformed line: bid and ask must be finite numbers")
+    if bid < 0.0 or ask <= 0.0:
+        raise ValueError("Malformed line: bid must be >= 0 and ask must be > 0")
+    if bid > ask:
+        raise ValueError(f"Malformed line: bid ({bid}) > ask ({ask})")
+    return symbol, bid, ask
+
+
+def _adapter_for_broker(broker: str, client: GuardedNseDataHttpClient) -> NseBrokerAdapter:
+    b = broker.strip().lower()
+    if b == "upstox":
+        return UpstoxDataAdapter(client)
+    if b == "groww":
+        return GrowwDataAdapter(client)
+    if b == "zerodha":
+        return ZerodhaDataAdapter(client)
+    raise ValueError(f"Unsupported NSE broker {broker!r}; expected upstox, groww, or zerodha")
+
+
+def run_nse_pair_interactive(
+    *,
+    broker: str = "upstox",
+    pairs_path: Path | None = None,
+    flags: OptionsFlags | None = None,
+    creds: NseBrokerCredentials | None = None,
+    http_client: ReadOnlyHttpClient | None = None,
+    input_stream: Any = None,
+    output_stream: Any = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> list[dict[str, Any]]:
+    """Criterion 8 interactive loop: read ``SYMBOL APP_BID APP_ASK``, fetch broker API immediately."""
+    assert_no_forbidden_nse_imports()
+    cfg = flags or load_flags()
+    verify_startup_safety(cfg)
+    if not cfg.nse_enabled:
+        raise RuntimeError("Blocked: OPTIONS_NSE_ENABLED=false (set OPTIONS_NSE_ENABLED=true)")
+    broker_creds = creds or load_nse_credentials()
+    adapter = _adapter_for_broker(broker, GuardedNseDataHttpClient(http_client))
+    if not adapter.has_credentials(broker_creds):
+        raise RuntimeError(f"Missing credentials ({adapter.credential_env_hint()}) for {broker}")
+
+    out_path = pairs_path or Path(f"options/var/nse_pairs_{adapter.broker_name}.jsonl")
+    in_io = input_stream if input_stream is not None else sys.stdin
+    out_io = output_stream if output_stream is not None else sys.stdout
+    clock = now_fn or (lambda: datetime.now(UTC))
+    is_tty = bool(hasattr(in_io, "isatty") and in_io.isatty())
+
+    if is_tty:
+        out_io.write(
+            f"N0 Criterion 8 interactive pairing ({adapter.broker_name}, market-data GET only).\n"
+            "Enter: INSTRUMENT_KEY APP_BID APP_ASK  ('q' or Ctrl-D to finish)\n"
+        )
+        out_io.flush()
+
+    recorded: list[dict[str, Any]] = []
+    while True:
+        if is_tty:
+            out_io.write("> ")
+            out_io.flush()
+        raw_line = in_io.readline()
+        if raw_line == "":
+            break
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.lower() in {"q", "quit", "exit"}:
+            break
+
+        app_ts_utc = clock().astimezone(UTC)
+        app_ts_ist = app_ts_utc.astimezone(NSE_TZ)
+        try:
+            symbol, app_bid, app_ask = parse_nse_pair_line(stripped)
+        except ValueError as exc:
+            out_io.write(f"REJECTED: {exc}\n")
+            out_io.flush()
+            continue
+
+        api_req_utc = clock().astimezone(UTC)
+        q, resp = adapter.fetch_single_quote(broker_creds, symbol)
+        gap_sec = abs((api_req_utc - app_ts_utc).total_seconds())
+        api_bid = q.bid if q is not None else None
+        api_ask = q.ask if q is not None else None
+        app_spr = app_ask - app_bid
+        api_spr = (api_ask - api_bid) if (api_bid is not None and api_ask is not None) else None
+        ratio = (api_spr / app_spr) if (app_spr > 0.0 and api_spr is not None) else None
+        valid = api_bid is not None and api_ask is not None and gap_sec <= NSE_PAIR_MAX_GAP_SEC
+        excl_reason = (
+            None
+            if valid
+            else ("missing_quote" if (api_bid is None or api_ask is None) else f"gap_gt_{int(NSE_PAIR_MAX_GAP_SEC)}s")
+        )
+
+        rec = {
+            "broker": adapter.broker_name,
+            "symbol": symbol,
+            "app_bid": app_bid,
+            "app_ask": app_ask,
+            "app_spread": app_spr,
+            "app_ts_ist": app_ts_ist.isoformat(timespec="seconds"),
+            "api_req_ts_ist": api_req_utc.astimezone(NSE_TZ).isoformat(timespec="seconds"),
+            "api_req_ts_utc": api_req_utc.isoformat(),
+            "api_quote_ts": q.quote_ts if q is not None else None,
+            "api_bid": api_bid,
+            "api_ask": api_ask,
+            "api_spread": api_spr,
+            "gap_sec": gap_sec,
+            "spread_ratio": ratio,
+            "valid": valid,
+            "exclusion_reason": excl_reason,
+            "http_status": resp.status if resp is not None else None,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+        recorded.append(rec)
+
+        lbl = "VALID" if valid else f"INVALID ({excl_reason})"
+        api_ba = f"{api_bid:.2f}/{api_ask:.2f}" if (api_bid is not None and api_ask is not None) else "N/A"
+        ratio_s = f"{ratio:.2f}x" if ratio is not None else "N/A"
+        out_io.write(
+            f"[{lbl}] {symbol} | app={app_bid:.2f}/{app_ask:.2f} | api={api_ba} | "
+            f"gap={gap_sec:.2f}s | ratio={ratio_s} | req_ist={rec['api_req_ts_ist']}\n"
+        )
+        out_io.flush()
+    return recorded
+
+
+def summarize_nse_pairs_jsonl(pairs_path: Path) -> dict[str, Any]:
+    """Mechanically summarize Criterion 8 pairs JSONL using the 90-second rule (no adjusting)."""
+    rows: list[dict[str, Any]] = []
+    if pairs_path.is_file():
+        for raw_line in pairs_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line:
+                rows.append(json.loads(line))
+    summary = evaluate_nse_quote_accuracy_pairs(rows)
+    summary["pairs_path"] = str(pairs_path)
+    return summary
+
+
+def format_nse_pairs_summary(summary: Mapping[str, Any]) -> str:
+    med_s = f"{summary['median_spread_ratio']:.2f}x" if summary.get("median_spread_ratio") is not None else "N/A"
+    out_s = (
+        f"{summary['share_outside_by_gt_1_tick'] * 100.0:.1f}%"
+        if summary.get("share_outside_by_gt_1_tick") is not None
+        else "N/A"
+    )
+    lines = [
+        "=== N0 Criterion 8: NSE Broker API vs App Paired Accuracy ===",
+        f"Pairs file            : {summary.get('pairs_path', 'N/A')}",
+        f"Valid pairs (<=90s)   : {summary['valid_pairs']} (excluded: {summary['excluded_pairs']})",
+        f"Median spread ratio   : {med_s} (API / app)",
+        f"Outside > 1 tick (0.05): {out_s}",
+        f"Verdict               : {summary['verdict']}",
+        "",
+        "| Symbol | App Bid/Ask | API Bid/Ask | Gap (s) | Ratio | Outside >1 Tick | Valid |",
+        "|---|---|---|---:|---:|---|---|",
+    ]
+    for r in summary.get("rows", []):
+        app_ba = f"{r['app_bid']:.2f}/{r['app_ask']:.2f}" if (r.get("app_bid") is not None and r.get("app_ask") is not None) else "N/A"
+        api_ba = f"{r['api_bid']:.2f}/{r['api_ask']:.2f}" if (r.get("api_bid") is not None and r.get("api_ask") is not None) else "N/A"
+        gap_s = f"{float(r['gap_sec']):.2f}s" if r.get("gap_sec") is not None else "N/A"
+        rat_s = f"{float(r['spread_ratio']):.2f}x" if r.get("spread_ratio") is not None else "N/A"
+        val_s = "VALID" if r.get("valid") else f"EXCLUDED ({r.get('exclusion_reason')})"
+        lines.append(f"| `{r.get('symbol')}` | {app_ba} | {api_ba} | {gap_s} | {rat_s} | `{r.get('outside_by_gt_1_tick')}` | {val_s} |")
+    return "\n".join(lines)
+
+
+def score_nse_stability_report(stab: Mapping[str, Any]) -> tuple[str, str]:
+    """Mechanically score Criterion 7 stability JSON (full NSE session 09:15-15:30 IST)."""
+    total = int(stab.get("total_checks") or 0)
+    ok = int(stab.get("successful_checks") or 0)
+    unrec = int(stab.get("unrecovered_drops") or 0)
+    max_gap = float(stab.get("max_gap_sec") or 0.0)
+    full_sess = bool(stab.get("full_session_covered"))
+    uptime = (ok / total) if total > 0 else 0.0
+    ev = (
+        f"checks={ok}/{total} (uptime={uptime * 100.0:.1f}%), "
+        f"disconnects={stab.get('disconnect_events', 0)}, recovered={stab.get('recovered_events', 0)}, "
+        f"unrecovered={unrec}, max_gap={max_gap:.1f}s, full_session={full_sess}"
+    )
+    if total == 0:
+        return "BLOCKED", "No stability checks recorded"
+    if unrec > 0 or uptime < 0.95:
+        return "FAIL", ev
+    if full_sess and uptime >= 0.99:
+        return "PASS", ev
+    return "PARTIAL", f"{ev} (partial session only — full 09:15-15:30 IST required for PASS)"
+
+
+def run_nse_session_stability_test(
+    *,
+    broker: str = "upstox",
+    symbol: str | None = None,
+    interval_sec: float = 60.0,
+    max_polls: int | None = None,
+    out_path: Path | None = None,
+    flags: OptionsFlags | None = None,
+    creds: NseBrokerCredentials | None = None,
+    http_client: ReadOnlyHttpClient | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Criterion 7: poll read-only market data across NSE session (09:15-15:30 IST), logging drops & reconnects."""
+    assert_no_forbidden_nse_imports()
+    cfg = flags or load_flags()
+    verify_startup_safety(cfg)
+    if not cfg.nse_enabled:
+        raise RuntimeError("Blocked: OPTIONS_NSE_ENABLED=false (set OPTIONS_NSE_ENABLED=true)")
+    broker_creds = creds or load_nse_credentials()
+    adapter = _adapter_for_broker(broker, GuardedNseDataHttpClient(http_client))
+    if not adapter.has_credentials(broker_creds):
+        raise RuntimeError(f"Missing credentials ({adapter.credential_env_hint()}) for {broker}")
+
+    clock = now_fn or (lambda: datetime.now(UTC))
+    sleep_fn = sleeper or time_mod.sleep
+    start_ist = clock().astimezone(NSE_TZ)
+    target_sym = symbol
+    if not target_sym:
+        disc_idx, _, _ = adapter.discover_active_option_contracts(broker_creds, as_of_date=start_ist.date())
+        target_sym = disc_idx or "NSE_FO|NIFTY_SAMPLE"
+
+    total_checks = 0
+    ok_checks = 0
+    disconnect_events = 0
+    recovered_events = 0
+    in_drop = False
+    drop_started_utc: datetime | None = None
+    max_gap_sec = 0.0
+    first_ok_ist: datetime | None = None
+    last_ok_ist: datetime | None = None
+
+    while True:
+        now_utc = clock().astimezone(UTC)
+        now_ist = now_utc.astimezone(NSE_TZ)
+        if not is_nse_market_hours(now_ist):
+            break
+        total_checks += 1
+        q, resp = adapter.fetch_single_quote(broker_creds, target_sym)
+        healthy = bool(
+            q is not None
+            and q.bid is not None
+            and q.ask is not None
+            and (resp is None or resp.status == 200)
+        )
+        if healthy:
+            ok_checks += 1
+            if first_ok_ist is None:
+                first_ok_ist = now_ist
+            last_ok_ist = now_ist
+            if in_drop and drop_started_utc is not None:
+                gap = (now_utc - drop_started_utc).total_seconds()
+                max_gap_sec = max(max_gap_sec, gap)
+                recovered_events += 1
+                in_drop = False
+                drop_started_utc = None
+        else:
+            if not in_drop:
+                disconnect_events += 1
+                in_drop = True
+                drop_started_utc = now_utc
+
+        if max_polls is not None and total_checks >= max_polls:
+            break
+        sleep_fn(interval_sec)
+
+    end_utc = clock().astimezone(UTC)
+    if in_drop and drop_started_utc is not None:
+        max_gap_sec = max(max_gap_sec, (end_utc - drop_started_utc).total_seconds())
+    unrecovered = disconnect_events - recovered_events
+    full_session = bool(
+        first_ok_ist is not None
+        and last_ok_ist is not None
+        and first_ok_ist.time() <= time(9, 25)
+        and last_ok_ist.time() >= time(15, 20)
+    )
+    report = {
+        "broker": adapter.broker_name,
+        "symbol": target_sym,
+        "session_date_ist": start_ist.date().isoformat(),
+        "started_ist": start_ist.isoformat(timespec="seconds"),
+        "ended_ist": end_utc.astimezone(NSE_TZ).isoformat(timespec="seconds"),
+        "interval_sec": interval_sec,
+        "total_checks": total_checks,
+        "successful_checks": ok_checks,
+        "uptime_pct": (ok_checks / total_checks) if total_checks > 0 else 0.0,
+        "disconnect_events": disconnect_events,
+        "recovered_events": recovered_events,
+        "unrecovered_drops": unrecovered,
+        "max_gap_sec": max_gap_sec,
+        "full_session_covered": full_session,
+    }
+    st, ev = score_nse_stability_report(report)
+    report["status"] = st
+    report["evidence"] = ev
+
+    dest = out_path or Path(f"options/var/nse_stability_{adapter.broker_name}.json")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
 def probe_single_broker(
     adapter: NseBrokerAdapter,
     *,
@@ -956,10 +1366,12 @@ def probe_single_broker(
     creds: NseBrokerCredentials,
     now_ist: datetime | None = None,
     raw_dir: Path = DEFAULT_N0_RAW_DIR,
-    index_symbol: str = "NSE_FO|NIFTY_SAMPLE",
-    stock_symbol: str = "NSE_FO|RELIANCE_SAMPLE",
+    index_symbol: str | None = None,
+    stock_symbol: str | None = None,
     underlying_key: str = "NSE_INDEX|Nifty 50",
     expiry_date: date | None = None,
+    stability_file: Path | None = None,
+    pairs_file: Path | None = None,
 ) -> dict[str, Any]:
     """Run N0 read-only probe for one broker adapter using identical normalized output schema."""
     assert_no_forbidden_nse_imports()
@@ -989,14 +1401,25 @@ def probe_single_broker(
     recorder = RawRecordingHttpClient(adapter.client, raw_dir=raw_dir / broker)
     adapter_with_rec = adapter.__class__(GuardedNseDataHttpClient(recorder))
 
-    exp_d = expiry_date or (ist_now.date() + timedelta(days=14))
+    # Auto-discover live active NIFTY + RELIANCE option keys when caller didn't override
+    resolved_idx = index_symbol
+    resolved_stk = stock_symbol
+    resolved_exp = expiry_date
+    if resolved_idx is None or resolved_stk is None or resolved_exp is None:
+        disc_idx, disc_stk, disc_exp = adapter_with_rec.discover_active_option_contracts(
+            creds, as_of_date=ist_now.date(), index_underlying=underlying_key
+        )
+        resolved_idx = resolved_idx or disc_idx or "NSE_FO|NIFTY_SAMPLE"
+        resolved_stk = resolved_stk or disc_stk or "NSE_FO|RELIANCE_SAMPLE"
+        resolved_exp = resolved_exp or disc_exp or (ist_now.date() + timedelta(days=14))
+
     quotes1, meta1 = adapter_with_rec.probe_live_quotes(
-        creds, index_symbol=index_symbol, stock_symbol=stock_symbol
+        creds, index_symbol=resolved_idx, stock_symbol=resolved_stk
     )
     c1_st, c1_ev = evaluate_criterion1_quotes(quotes1)
 
     quotes2, meta2 = adapter_with_rec.probe_option_chain(
-        creds, underlying_key=underlying_key, expiry_date=exp_d
+        creds, underlying_key=underlying_key, expiry_date=resolved_exp
     )
     c2_st, c2_ev = evaluate_criterion2_chain(quotes2)
 
@@ -1006,7 +1429,7 @@ def probe_single_broker(
 
     hist_meta = adapter_with_rec.probe_historical_and_expired(
         creds,
-        sample_instrument_key=index_symbol,
+        sample_instrument_key=resolved_idx,
         underlying_key=underlying_key,
         as_of_date=ist_now.date(),
     )
@@ -1028,10 +1451,35 @@ def probe_single_broker(
         else "Token accepted on live market-data call; verify daily expiry, unattended EC2 login, and static-IP rule empirically"
     )
 
+    # Criterion 7 (stability artifact if present)
+    c7_st, c7_ev = "BLOCKED", "Full-session (09:15-15:30 IST) reconnect test not yet executed (run --stability-run)"
+    if stability_file is not None and stability_file.is_file():
+        stab_obj = json.loads(stability_file.read_text(encoding="utf-8"))
+        c7_st, c7_ev = score_nse_stability_report(stab_obj)
+
+    # Criterion 8 (paired app accuracy artifact if present)
+    c8_st, c8_ev = "BLOCKED", "Paired broker-app reading (90s rule, >=8 valid pairs) not yet supplied (run --pair-interactive)"
+    if pairs_file is not None and pairs_file.is_file():
+        p_summ = summarize_nse_pairs_jsonl(pairs_file)
+        if p_summ["verdict"] == "MEASURED":
+            c8_st = "PASS"
+        else:
+            c8_st = "BLOCKED"
+        c8_ev = (
+            f"verdict={p_summ['verdict']}, valid_pairs={p_summ['valid_pairs']} "
+            f"(excluded={p_summ['excluded_pairs']}), median_ratio={p_summ['median_spread_ratio']}, "
+            f"outside_gt_1_tick={p_summ['share_outside_by_gt_1_tick']}"
+        )
+
     return {
         "broker": broker,
         "run_ts_ist": ist_now.isoformat(),
         "in_nse_market_hours": in_hours,
+        "resolved_contracts": {
+            "index_symbol": resolved_idx,
+            "stock_symbol": resolved_stk,
+            "expiry_date": resolved_exp.isoformat(),
+        },
         "raw_files_saved": [str(p) for p in recorder.saved_files],
         "field_diagnostics_quotes": aggregate_field_diagnostics(quotes1),
         "field_diagnostics_chain": aggregate_field_diagnostics(quotes2),
@@ -1042,14 +1490,8 @@ def probe_single_broker(
             "4_historical_and_expired": {"status": c4_st, "evidence": c4_ev},
             "5_auth_and_static_ip": {"status": c5_st, "evidence": c5_ev},
             "6_cost": {"status": "INFO", "evidence": base_cost},
-            "7_session_stability": {
-                "status": "BLOCKED",
-                "evidence": "Full-session (09:15-15:30 IST) reconnect test not yet executed",
-            },
-            "8_quote_accuracy": {
-                "status": "BLOCKED",
-                "evidence": "Paired broker-app reading (90s rule, >=8 valid pairs) not yet supplied",
-            },
+            "7_session_stability": {"status": c7_st, "evidence": c7_ev},
+            "8_quote_accuracy": {"status": c8_st, "evidence": c8_ev},
         },
         "meta": {"quotes": meta1, "chain": meta2, "ws": ws_meta, "historical": hist_meta},
     }
@@ -1091,6 +1533,12 @@ def run_n0_bakeoff(
     now_ist: datetime | None = None,
     raw_dir: Path = DEFAULT_N0_RAW_DIR,
     force_all_brokers: bool = False,
+    index_symbol: str | None = None,
+    stock_symbol: str | None = None,
+    underlying_key: str = "NSE_INDEX|Nifty 50",
+    expiry_date: date | None = None,
+    stability_file: Path | None = None,
+    pairs_file: Path | None = None,
 ) -> dict[str, Any]:
     """Run N0 bake-off: Upstox first; Groww & Zerodha ONLY if Upstox fails Criteria 1-5."""
     cfg = flags or load_flags()
@@ -1103,6 +1551,12 @@ def run_n0_bakeoff(
         creds=broker_creds,
         now_ist=now_ist,
         raw_dir=raw_dir,
+        index_symbol=index_symbol,
+        stock_symbol=stock_symbol,
+        underlying_key=underlying_key,
+        expiry_date=expiry_date,
+        stability_file=stability_file,
+        pairs_file=pairs_file,
     )
     reports: dict[str, dict[str, Any]] = {"upstox": upstox}
 
@@ -1114,6 +1568,10 @@ def run_n0_bakeoff(
             creds=broker_creds,
             now_ist=now_ist,
             raw_dir=raw_dir,
+            index_symbol=index_symbol,
+            stock_symbol=stock_symbol,
+            underlying_key=underlying_key,
+            expiry_date=expiry_date,
         )
         reports["zerodha"] = probe_single_broker(
             ZerodhaDataAdapter(guarded),
@@ -1121,6 +1579,10 @@ def run_n0_bakeoff(
             creds=broker_creds,
             now_ist=now_ist,
             raw_dir=raw_dir,
+            index_symbol=index_symbol,
+            stock_symbol=stock_symbol,
+            underlying_key=underlying_key,
+            expiry_date=expiry_date,
         )
     else:
         ist_now = (now_ist or datetime.now(NSE_TZ)).astimezone(NSE_TZ)
@@ -1206,13 +1668,56 @@ def render_n0_bakeoff_markdown(bakeoff: Mapping[str, Any]) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="N0 Read-Only NSE Broker Market-Data Bake-Off")
+    parser.add_argument("--broker", default="upstox", choices=("upstox", "groww", "zerodha"))
+    parser.add_argument("--index-symbol", default=None, help="Override active index option key")
+    parser.add_argument("--stock-symbol", default=None, help="Override active stock option key")
+    parser.add_argument("--underlying-key", default="NSE_INDEX|Nifty 50")
+    parser.add_argument("--expiry-date", default=None, help="Override expiry YYYY-MM-DD")
+    parser.add_argument("--pair-interactive", action="store_true", help="Criterion 8: interactive app-vs-API pairing (90s rule)")
+    parser.add_argument("--pair-summary", action="store_true", help="Criterion 8: mechanical summary of pairs JSONL")
+    parser.add_argument("--pairs-file", type=Path, default=None)
+    parser.add_argument("--stability-run", action="store_true", help="Criterion 7: NSE session stability & reconnect runner")
+    parser.add_argument("--stability-symbol", default=None)
+    parser.add_argument("--stability-interval-sec", type=float, default=60.0)
+    parser.add_argument("--stability-max-polls", type=int, default=None)
+    parser.add_argument("--stability-file", type=Path, default=None)
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_N0_RAW_DIR)
     parser.add_argument("--output", type=Path, default=DEFAULT_N0_BAKEOFF_DOC)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--all-brokers", action="store_true", help="Probe all 3 brokers regardless of Upstox outcome")
     args = parser.parse_args(argv)
 
-    result = run_n0_bakeoff(raw_dir=args.raw_dir, force_all_brokers=args.all_brokers)
+    if args.pair_interactive:
+        run_nse_pair_interactive(broker=args.broker, pairs_path=args.pairs_file)
+        return 0
+
+    if args.pair_summary:
+        pf = args.pairs_file or Path(f"options/var/nse_pairs_{args.broker}.jsonl")
+        print(format_nse_pairs_summary(summarize_nse_pairs_jsonl(pf)))
+        return 0
+
+    if args.stability_run:
+        rep = run_nse_session_stability_test(
+            broker=args.broker,
+            symbol=args.stability_symbol,
+            interval_sec=args.stability_interval_sec,
+            max_polls=args.stability_max_polls,
+            out_path=args.stability_file,
+        )
+        print(json.dumps(rep, indent=2))
+        return 0
+
+    exp_d = date.fromisoformat(args.expiry_date) if args.expiry_date else None
+    result = run_n0_bakeoff(
+        raw_dir=args.raw_dir,
+        force_all_brokers=args.all_brokers,
+        index_symbol=args.index_symbol,
+        stock_symbol=args.stock_symbol,
+        underlying_key=args.underlying_key,
+        expiry_date=exp_d,
+        stability_file=args.stability_file,
+        pairs_file=args.pairs_file,
+    )
     md = render_n0_bakeoff_markdown(result)
     if args.write:
         args.output.parent.mkdir(parents=True, exist_ok=True)
