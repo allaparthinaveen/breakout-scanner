@@ -1,6 +1,7 @@
 # Isolated runtime data and local caches for options/
 var/
 research/reports/raw/
+nse/research/reports/raw/
 __pycache__/
 *.py[cod]
 .pytest_cache/
