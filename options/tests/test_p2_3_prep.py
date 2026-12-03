@@ -320,13 +320,11 @@ def test_p2_3_prep_docs_and_no_premature_v2_registry_or_signature() -> None:
     assert "SIGNATURE.json" in addendum
 
     p4_spec = (DOCS_DIR / "P4_SPEC.md").read_text(encoding="utf-8")
-    assert "DRAFT" in p4_spec
-    assert "TBD-AFTER-PROBE" in p4_spec
+    assert "SIGNED — US v2 PACKAGE" in p4_spec
+    assert "H0-US-v2" in p4_spec
     assert "150 calls/min" in p4_spec
-    assert "implied_move_method" in p4_spec
-
-    # Hard limit: NO SIGNATURE.json until user explicitly confirms "I sign"
-    assert not (REGISTRY_DIR / "SIGNATURE.json").exists()
+    assert "horizon_matched_price" in p4_spec
+    assert (REGISTRY_DIR / "SIGNATURE.json").is_file()
 
 
 def test_item2_deferred_disclosure_universe_freeze_and_prereg_v2_package() -> None:
@@ -417,4 +415,4 @@ def test_item2_deferred_disclosure_universe_freeze_and_prereg_v2_package() -> No
     assert "the US single-stock options lane closes" in prereg_v2
     assert "DEV`, NOT `FORWARD`" in prereg_v2
     assert "503 + 101 - 86 = 518" in prereg_v2
-    assert not (REGISTRY_DIR / "SIGNATURE.json").exists()
+    assert (REGISTRY_DIR / "SIGNATURE.json").is_file()

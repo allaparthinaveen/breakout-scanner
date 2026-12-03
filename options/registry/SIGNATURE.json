@@ -1,0 +1,120 @@
+{
+  "confirmation_phrase": "I sign the US v2 package",
+  "covered_files": [
+    {
+      "canonical_sha256": null,
+      "path": "options/docs/PREREG_OPTIONS_V2.md",
+      "raw_file_sha256": "ea8c08e2968a457f3eee759de6be03beb7e4cf7ee1ed0049b3c945a14c250241",
+      "role": "pre_registration_v2_us_package",
+      "status": "COVERED"
+    },
+    {
+      "canonical_sha256": "6ca2d15e5d327c25f16b6a28a9617fd530c3439aaca40eabb74e80ffad16359b",
+      "experiment_id": "H0-US-v2",
+      "path": "options/registry/H0-US-v2.json",
+      "raw_file_sha256": "058172a7371be72c9acbd055117e5dbaf46fe951d65fbf666e5afbed6bc84f9b",
+      "role": "sole_us_decision_cost_gate",
+      "status": "COVERED"
+    },
+    {
+      "canonical_sha256": "54720967f3b8086d5a682e3e659305359e18899e1f2883cf7e1bfe8a5821739b",
+      "experiment_id": "H1a-US-v2",
+      "path": "options/registry/H1a-US-v2.json",
+      "raw_file_sha256": "168fadfbd4ae3574cb26fe014ebd31c762ee65a283640779c0cccb705b795fb8",
+      "role": "descriptive_only_earnings_event_capture_dev",
+      "status": "COVERED"
+    },
+    {
+      "canonical_sha256": "4de61fae687b108393933b920a1bb05ab9459e10d5287795b192864d0d06cfa4",
+      "experiment_id": "H1b-US-v2",
+      "path": "options/registry/H1b-US-v2.json",
+      "raw_file_sha256": "ef4df6363b2b32e8a481b2494a4f2f61212f1a714cee9e367536e199d2c8399d",
+      "role": "descriptive_only_pre_earnings_vol_runup_dev",
+      "status": "COVERED"
+    },
+    {
+      "canonical_sha256": "80e706a814daa6e454f92bc1578c728ef01214e01e073cdcf9214193d0ffc790",
+      "path": "options/research/universe_us_sp500_ndx100.json",
+      "raw_file_sha256": "19ba71a034417b6409de797d6a25b2de7f435ab40d73378bf4832a5a41ca6afa",
+      "role": "frozen_us_universe_sp500_union_ndx100",
+      "status": "COVERED"
+    },
+    {
+      "canonical_sha256": "c1369290f564728f3d3e906df3bf387d40de74f65765ec7db198667cdd426941",
+      "path": "options/research/universe_probe_40.json",
+      "raw_file_sha256": "7f56fc623b12773751b29d4ac15fcaaacd1a7be727bf16658116d21cf4e26db3",
+      "role": "info_only_40_name_panel_and_h2_iv30_list",
+      "status": "COVERED"
+    }
+  ],
+  "hash_methods": {
+    "raw_file_sha256": "SHA-256 hex digest of exact file bytes on disk (equivalent to shasum -a 256).",
+    "registry_canonical_sha256": "SHA-256 hex digest of UTF-8 json.dumps(payload_without_sha256_key, sort_keys=True, separators=(\",\", \":\")) per options.core.ledger.compute_registry_sha256.",
+    "universe_canonical_sha256": "SHA-256 hex digest of UTF-8 json.dumps(json.loads(file_text), sort_keys=True, separators=(\",\", \":\")) over the full parsed JSON object (no excluded keys) per options.us.signature.compute_json_canonical_sha256."
+  },
+  "not_covered": [
+    {
+      "canonical_sha256": "1da09f85c33f047128ad822c5e6537a64a827f21329ea06ff5c1df1eaa77505f",
+      "experiment_id": "H0-NSE-v1",
+      "path": "options/registry/H0-NSE-v1.json",
+      "raw_file_sha256": "fbcf7d07ca49351695f133a0fea31f085c5870eac92c45eb05d3b896cf656e63",
+      "role": "deferred_to_post_N0_nse_prereg",
+      "status": "NOT_COVERED"
+    },
+    {
+      "canonical_sha256": "d7ff8829d944fb992e00b7137e26198025d6e44c4f8cf165eaec96d921d55273",
+      "experiment_id": "H1a-NSE-v1",
+      "path": "options/registry/H1a-NSE-v1.json",
+      "raw_file_sha256": "2ae430e21083308397029d5a31a379c6b0b0fd584e3d6d76e99fa4309ae8a1fa",
+      "role": "deferred_to_post_N0_nse_prereg",
+      "status": "NOT_COVERED"
+    },
+    {
+      "canonical_sha256": "9f4ae536f6041ac2130806f2cc61c1c5205bbb587afe6e82ab6b486e72751ce3",
+      "experiment_id": "H2-US-v1",
+      "path": "options/registry/H2-US-v1.json",
+      "raw_file_sha256": "35b4cda106ab54f7cdb1ee6b9e2b3762708cc79665e17beffb80cfe262e4dd5a",
+      "role": "blocked_no_iv_history",
+      "status": "NOT_COVERED"
+    },
+    {
+      "canonical_sha256": "e92dcacdb365fc15469f4abe1b89d11d8aae39729e72cddbb4d5dc55eeeb9608",
+      "experiment_id": "H3-US-v1",
+      "path": "options/registry/H3-US-v1.json",
+      "raw_file_sha256": "61f1a2037040843ea4eda2574b51c5db28e38e8c477ea318c0a423bb7b7b6872",
+      "role": "diagnostic_shadow_vcp_arm",
+      "status": "NOT_COVERED"
+    }
+  ],
+  "scope": "US_V2_PACKAGE_ONLY",
+  "signature_version": "2.0-us",
+  "signed_date": "2026-12-03",
+  "signed_utc": "2026-12-02T16:54:33+00:00",
+  "signer": "Mr N",
+  "superseded_lineage": [
+    {
+      "canonical_sha256": "871a56793ee757112006e0fa698a701375f9516c7822111c719eb0b67fee7128",
+      "experiment_id": "H0-US-v1",
+      "path": "options/registry/H0-US-v1.json",
+      "raw_file_sha256": "ddbf1de5d9f2a230b439ac1201988c2d4117ae30b89cbca7f14969f2fffe25f9",
+      "role": "superseded_by_H0-US-v2",
+      "status": "SUPERSEDED"
+    },
+    {
+      "canonical_sha256": "b24a3202e926a6d2af6da1e52570d3fc5b57fc73c9ac5d43e4aab00874f1b93d",
+      "experiment_id": "H1a-US-v1",
+      "path": "options/registry/H1a-US-v1.json",
+      "raw_file_sha256": "3bcdce7ee4829f2fdc09d03c73032506cae7b9b8457c247f082289623223489a",
+      "role": "superseded_by_H1a-US-v2",
+      "status": "SUPERSEDED"
+    },
+    {
+      "canonical_sha256": "71bc7d1d11913cb8584706b3340aa6bff7d982a071e078df5dc9ee34e2135cc8",
+      "experiment_id": "H1b-US-v1",
+      "path": "options/registry/H1b-US-v1.json",
+      "raw_file_sha256": "16dc785bf93f74db30bedf291dd989a96de94ca8b92d30a80064388fd9a5dcf4",
+      "role": "superseded_by_H1b-US-v2",
+      "status": "SUPERSEDED"
+    }
+  ]
+}
