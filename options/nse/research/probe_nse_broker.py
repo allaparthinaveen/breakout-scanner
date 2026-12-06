@@ -309,6 +309,7 @@ class UpstoxDataAdapter(NseBrokerAdapter):
         return {
             "Accept": "application/json",
             "Authorization": f"Bearer {creds.upstox_access_token or ''}",
+            "User-Agent": "options-n0-probe/1.0",
         }
 
     def discover_active_option_contracts(
@@ -626,6 +627,7 @@ class GrowwDataAdapter(NseBrokerAdapter):
             "Accept": "application/json",
             "Authorization": f"Bearer {creds.groww_access_token or ''}",
             "X-API-VERSION": "1.0",
+            "User-Agent": "options-n0-probe/1.0",
         }
 
     @staticmethod
@@ -791,6 +793,7 @@ class ZerodhaDataAdapter(NseBrokerAdapter):
         return {
             "X-Kite-Version": "3",
             "Authorization": f"token {creds.zerodha_api_key or ''}:{creds.zerodha_access_token or ''}",
+            "User-Agent": "options-n0-probe/1.0",
         }
 
     @staticmethod
