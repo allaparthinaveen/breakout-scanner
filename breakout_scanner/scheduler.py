@@ -262,7 +262,7 @@ class SessionScheduler:
 
         self.safeguards = ProductionSafeguards(self.cfg)
         if os.getenv("KILL_SWITCH", "").lower() in ("true", "1", "yes"):
-            self.safeguards.engage_kill_switch("KILL_SWITCH environment variable is set")
+            self.safeguards.engage_kill_switch("KILL_SWITCH environment variable is set", source="env")
 
         # Persistent Portfolio State Engine (P0-4 & P0-5)
         mkt_suffix = f"_{self.market_id.lower()}" if self.market_id else ""
@@ -383,6 +383,46 @@ class SessionScheduler:
                     all_sent = False
         return all_sent
 
+    def _current_session_date_str(self, now_dt: datetime) -> str:
+        """Returns exchange-local YYYY-MM-DD when market_session is configured, else local date."""
+        if self.market_session is not None:
+            try:
+                now_utc = pd.Timestamp(now_dt)
+                if now_utc.tzinfo is None:
+                    now_utc = now_utc.tz_localize("UTC")
+                return self.market_session.to_market_tz(now_utc).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        return now_dt.date().isoformat()
+
+    def _notify_kill_switch_once(self, session_date: str, reason: str, source: Optional[str] = None) -> None:
+        """Dispatches a deduplicated one-shot Telegram alert when safeguards halt the scanner."""
+        market_label = (self.market_id or "ALL").upper()
+        src = (source or getattr(self.safeguards, "kill_switch_source", None) or "unknown").lower()
+        sig = f"KILL_SWITCH_ALERT:{market_label}:{session_date}:{src}"
+        if self.deduplicator.is_duplicate(sig):
+            return
+
+        auto_note = (
+            "Auto-resets on next trading session."
+            if src == "daily_loss"
+            else "Manual intervention required (check KILL_SWITCH env or data/KILL_SWITCH)."
+        )
+        safe_reason = str(reason).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        msg = (
+            f"🛑 <b>SCANNER HALTED — {market_label}</b>\n"
+            f"<b>Trigger:</b> {src}\n"
+            f"<b>Reason:</b> {safe_reason}\n"
+            f"<i>{auto_note}</i>"
+        )
+        try:
+            sent = self.send_telegram_alert(msg)
+        except Exception as exc:
+            self.logger.error(f"Failed to send kill-switch Telegram alert: {exc}")
+            sent = False
+        if sent:
+            self.deduplicator.record_alert(sig, {"market": market_label, "source": src, "reason": reason})
+
     def scan_and_alert(self, force: bool = False) -> dict:
         """
         Core scanning execution triggered upon candle close.
@@ -436,10 +476,24 @@ class SessionScheduler:
                     "candidates": [],
                 }
 
+        # Session Rollover Check: auto-reset daily PnL & daily-loss kill switch on new trading day
+        session_date = self._current_session_date_str(now_dt)
+        if self.portfolio_state.ensure_current_session(session_date=session_date):
+            self.safeguards.reset_daily_loss_kill_switch()
+
+        # Re-evaluate runtime env / lockfile kill-switch triggers on each scan
+        self.safeguards.check_kill_switch_triggers()
+
         # Production Safeguards Check 1: Kill Switch
         if self.safeguards.kill_switch_active:
-            reason_msg = "Global Kill Switch is ACTIVE. Halting scan and alert pipeline."
+            detail = self.safeguards.kill_switch_reason or "Global Kill Switch is ACTIVE."
+            reason_msg = f"Global Kill Switch is ACTIVE ({detail}). Halting scan and alert pipeline."
             self.logger.critical(f"🛑 [SAFEGUARDS] {reason_msg}")
+            self._notify_kill_switch_once(
+                session_date=session_date,
+                reason=detail,
+                source=self.safeguards.kill_switch_source,
+            )
             try:
                 log_event(
                     event="job_skipped",
@@ -461,8 +515,14 @@ class SessionScheduler:
         # Production Safeguards Check 2: Daily Loss Limit (P0-5)
         account_size = float(self.cfg.get('risk', {}).get('account_size', 100000.0))
         if not self.safeguards.check_daily_loss_limit(account_size, portfolio_state=self.portfolio_state):
+            detail = self.safeguards.kill_switch_reason or "Daily loss limit breached. Circuit breaker tripped."
             reason_msg = "Daily loss limit breached. Circuit breaker tripped."
             self.logger.critical(f"🛑 [SAFEGUARDS] {reason_msg}")
+            self._notify_kill_switch_once(
+                session_date=session_date,
+                reason=detail,
+                source="daily_loss",
+            )
             try:
                 log_event(
                     event="job_skipped",
@@ -489,7 +549,13 @@ class SessionScheduler:
 
         # Re-check daily loss circuit breaker post-MTM update
         if not self.safeguards.check_daily_loss_limit(account_size, portfolio_state=self.portfolio_state):
+            detail = self.safeguards.kill_switch_reason or "Daily loss limit breached post-market update."
             self.logger.critical("🛑 [SAFEGUARDS] Daily loss limit breached post-market update. Halting.")
+            self._notify_kill_switch_once(
+                session_date=session_date,
+                reason=detail,
+                source="daily_loss",
+            )
             return {
                 "scanned": len(setups),
                 "fresh_alerts": 0,

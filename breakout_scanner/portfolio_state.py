@@ -57,6 +57,34 @@ class PortfolioStateManager:
         except Exception:
             pass
 
+    def ensure_current_session(self, session_date: Optional[str] = None) -> bool:
+        """
+        Rolls over daily PnL, risk, and circuit-breaker counters when the trading session
+        date advances while the daemon remains running across midnight.
+        Returns True if a session rollover occurred.
+        """
+        today_str = session_date or date.today().isoformat()
+        if self.date_str == today_str:
+            return False
+
+        logger.info(
+            f"🔄 [PORTFOLIO STATE] New session detected ({self.date_str} -> {today_str}). "
+            "Resetting daily risk/loss counters."
+        )
+        self.date_str = today_str
+        self.closed_positions_today = []
+        self.cumulative_daily_risk = sum(
+            float(p.get("dollar_risk", 0.0)) for p in self.active_positions.values()
+        )
+        self.realized_daily_pnl = 0.0
+        self.unrealized_daily_pnl = sum(
+            float(p.get("unrealized_pnl", 0.0)) for p in self.active_positions.values()
+        )
+        self.circuit_breaker_tripped = False
+        self.circuit_breaker_reason = None
+        self.save()
+        return True
+
     def load(self):
         """Loads state from disk. Automatically resets daily metrics if session date has changed."""
         today_str = date.today().isoformat()
@@ -387,8 +415,6 @@ class PortfolioStateManager:
                 logger.info(f"📤 [POSITION CLOSED] {sym} closed by {reason}. Realized P&L: ${realized:+.2f}")
 
         self.unrealized_daily_pnl = round(total_unrealized, 2)
-        self.save()
-        return exit_events
         self.save()
         return exit_events
 

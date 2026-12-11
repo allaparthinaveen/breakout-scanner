@@ -15,14 +15,23 @@ class ProductionSafeguards:
     def __init__(self, cfg: dict):
         self.cfg = cfg or {}
         self.kill_switch_active = False
+        self.kill_switch_source: Optional[str] = None
+        self.kill_switch_reason: Optional[str] = None
         self.daily_pnl = 0.0
-        self.max_daily_loss = self.cfg.get('risk', {}).get('max_daily_loss_pct', 2.0) / 100.0
+        safeguards_cfg = self.cfg.get('safeguards', {}) or {}
+        risk_cfg = self.cfg.get('risk', {}) or {}
+        raw_max_loss = safeguards_cfg.get('max_daily_loss_pct', risk_cfg.get('max_daily_loss_pct', 2.0))
+        self.max_daily_loss = float(raw_max_loss) / 100.0
         self.last_rejection_reason: Optional[str] = None
         self.kill_switch_file = (
             os.getenv("KILL_SWITCH_FILE")
-            or self.cfg.get('safeguards', {}).get('kill_switch_file', "data/KILL_SWITCH")
+            or safeguards_cfg.get('kill_switch_file', "data/KILL_SWITCH")
         )
         self.check_kill_switch_triggers()
+
+    def _currency_symbol(self) -> str:
+        curr = str(self.cfg.get("currency", "") or "").upper()
+        return "₹" if curr == "INR" else "$"
 
     def check_kill_switch_triggers(self) -> bool:
         """
@@ -33,24 +42,40 @@ class ProductionSafeguards:
             return True
 
         if os.getenv("KILL_SWITCH", "").lower() in ("true", "1", "yes"):
-            self.engage_kill_switch("KILL_SWITCH environment variable is set")
+            self.engage_kill_switch("KILL_SWITCH environment variable is set", source="env")
             return True
 
         if self.kill_switch_file and os.path.exists(self.kill_switch_file):
-            self.engage_kill_switch(f"Kill switch file trigger detected: {self.kill_switch_file}")
+            self.engage_kill_switch(f"Kill switch file trigger detected: {self.kill_switch_file}", source="file")
             return True
 
         return False
 
-    def engage_kill_switch(self, reason: str):
+    def engage_kill_switch(self, reason: str, source: str = "manual"):
         """Immediately halts all new trading activity."""
         self.kill_switch_active = True
+        self.kill_switch_source = source
+        self.kill_switch_reason = reason
         logger.critical(f"🛑 KILL SWITCH ENGAGED: {reason}")
         
     def reset_kill_switch(self):
         """Manually re-enables trading."""
         self.kill_switch_active = False
+        self.kill_switch_source = None
+        self.kill_switch_reason = None
         logger.info("🟢 Kill switch disengaged. System active.")
+
+    def reset_daily_loss_kill_switch(self) -> bool:
+        """
+        Auto-resets a daily-loss circuit-breaker kill switch on a new trading session.
+        Never clears manual, env-var, or lockfile kill switches.
+        """
+        self.daily_pnl = 0.0
+        if self.kill_switch_active and self.kill_switch_source == "daily_loss":
+            logger.info("🔄 [SAFEGUARDS] New trading session detected. Resetting prior day's daily-loss kill switch.")
+            self.reset_kill_switch()
+            return True
+        return False
         
     def check_stale_data(
         self,
@@ -97,13 +122,20 @@ class ProductionSafeguards:
             self.daily_pnl = portfolio_state.get_total_daily_pnl()
             if portfolio_state.circuit_breaker_tripped:
                 if not self.kill_switch_active:
-                    self.engage_kill_switch(portfolio_state.circuit_breaker_reason or "Persistent Circuit Breaker Tripped")
+                    self.engage_kill_switch(
+                        portfolio_state.circuit_breaker_reason or "Persistent Circuit Breaker Tripped",
+                        source="daily_loss",
+                    )
                 return False
 
         max_loss_cash = current_capital * self.max_daily_loss
         if self.daily_pnl <= -max_loss_cash:
             if not self.kill_switch_active:
-                self.engage_kill_switch(f"Daily loss limit reached (-${abs(self.daily_pnl):.2f})")
+                curr_sym = self._currency_symbol()
+                self.engage_kill_switch(
+                    f"Daily loss limit reached (-{curr_sym}{abs(self.daily_pnl):.2f})",
+                    source="daily_loss",
+                )
             return False
         return True
         

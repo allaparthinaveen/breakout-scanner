@@ -77,19 +77,95 @@ def test_live_scanner_cli_default_one_off_mode():
 # 0.2 Wire ProductionSafeguards into Live Alert/Scan Flow Tests
 # =====================================================================
 
-def test_safeguards_kill_switch_blocks_scheduler():
-    """When kill-switch is active, scheduler aborts scan without querying symbols."""
-    cfg = {"risk": {"max_daily_loss_pct": 2.0, "account_size": 100000.0}}
+def test_safeguards_kill_switch_blocks_scheduler(tmp_path):
+    """When kill-switch is active, scheduler aborts scan without querying symbols and sends 1-shot alert."""
     scheduler = SessionScheduler(
         cfg_path="config/default.yaml",
         watchlist_files=[],
+        dedup_file=str(tmp_path / "dedup.json"),
     )
     scheduler.scanner.scan = MagicMock()
+    scheduler.send_telegram_alert = MagicMock(return_value=True)
     scheduler.safeguards.engage_kill_switch("Manual test trigger")
 
     result = scheduler.scan_and_alert()
     assert result["status"] == "HALTED_BY_KILL_SWITCH"
     scheduler.scanner.scan.assert_not_called()
+    assert scheduler.send_telegram_alert.call_count == 1
+    assert "Manual test trigger" in scheduler.send_telegram_alert.call_args[0][0]
+
+    # Second scan on the same day stays halted and does NOT spam Telegram again
+    result2 = scheduler.scan_and_alert()
+    assert result2["status"] == "HALTED_BY_KILL_SWITCH"
+    assert scheduler.send_telegram_alert.call_count == 1
+
+
+def test_safeguards_reads_safeguards_section_max_daily_loss_pct_and_inr_symbol():
+    """ProductionSafeguards honors safeguards.max_daily_loss_pct and formats INR currency."""
+    cfg = {
+        "currency": "INR",
+        "risk": {"account_size": 1000000.0},
+        "safeguards": {"max_daily_loss_pct": 1.5},
+    }
+    safeguards = ProductionSafeguards(cfg)
+    assert safeguards.max_daily_loss == pytest.approx(0.015)
+
+    safeguards.daily_pnl = -16000.0  # -1.6% > 1.5% cap
+    assert safeguards.check_daily_loss_limit(current_capital=1000000.0) is False
+    assert safeguards.kill_switch_active is True
+    assert safeguards.kill_switch_source == "daily_loss"
+    assert "₹16000.00" in (safeguards.kill_switch_reason or "")
+
+
+def test_daily_loss_kill_switch_auto_resets_on_new_session_but_manual_stays_latched(tmp_path):
+    """Daily-loss trip halts same day, alerts once, and auto-resets on next trading day; manual kill switch never auto-resets."""
+    from breakout_scanner.portfolio_state import PortfolioStateManager
+
+    scheduler = SessionScheduler(
+        cfg_path="config/profiles/nse_production.yaml",
+        watchlist_files=[],
+        dedup_file=str(tmp_path / "dedup.json"),
+        enforce_market_hours=False,
+    )
+    scheduler.portfolio_state = PortfolioStateManager(state_file=str(tmp_path / "portfolio_nse.json"))
+    scheduler.portfolio_state.date_str = "2026-12-08"
+    scheduler.portfolio_state.realized_daily_pnl = -20739.07
+    scheduler.portfolio_state.save()
+    scheduler.scanner.scan = MagicMock(return_value=[])
+    scheduler.send_telegram_alert = MagicMock(return_value=True)
+
+    # Day 1: Daily loss trips circuit breaker and alerts Telegram once
+    scheduler._current_session_date_str = MagicMock(return_value="2026-12-08")
+    res_day1_a = scheduler.scan_and_alert()
+    assert res_day1_a["status"] == "HALTED_BY_DAILY_LOSS"
+    assert scheduler.safeguards.kill_switch_active is True
+    assert scheduler.safeguards.kill_switch_source == "daily_loss"
+    assert scheduler.send_telegram_alert.call_count == 1
+    assert "Auto-resets on next trading session" in scheduler.send_telegram_alert.call_args[0][0]
+
+    # Day 1 subsequent scan: stays halted, no duplicate Telegram spam
+    res_day1_b = scheduler.scan_and_alert()
+    assert res_day1_b["status"] == "HALTED_BY_KILL_SWITCH"
+    assert scheduler.send_telegram_alert.call_count == 1
+    scheduler.scanner.scan.assert_not_called()
+
+    # Day 2 rollover: daily PnL resets to 0, daily-loss kill switch clears, scan executes normally
+    scheduler._current_session_date_str = MagicMock(return_value="2026-12-09")
+    res_day2 = scheduler.scan_and_alert()
+    assert res_day2.get("status") != "HALTED_BY_KILL_SWITCH"
+    assert res_day2.get("status") != "HALTED_BY_DAILY_LOSS"
+    assert scheduler.safeguards.kill_switch_active is False
+    assert scheduler.portfolio_state.date_str == "2026-12-09"
+    assert scheduler.portfolio_state.realized_daily_pnl == 0.0
+    scheduler.scanner.scan.assert_called_once()
+
+    # Day 3 with MANUAL kill switch: rollover must NOT clear manual kill switch
+    scheduler.safeguards.engage_kill_switch("Operator maintenance halt", source="manual")
+    scheduler._current_session_date_str = MagicMock(return_value="2026-12-10")
+    res_day3 = scheduler.scan_and_alert()
+    assert res_day3["status"] == "HALTED_BY_KILL_SWITCH"
+    assert scheduler.safeguards.kill_switch_active is True
+    assert scheduler.scanner.scan.call_count == 1
 
 
 def test_safeguards_env_var_kill_switch():
