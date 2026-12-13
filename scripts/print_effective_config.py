@@ -16,7 +16,7 @@ from breakout_scanner.config import load_config
 from breakout_scanner.audit_ledger import compute_config_hash
 
 
-def get_effective_config(config_path: str = "config/default.yaml") -> dict:
+def get_effective_config(config_path: str = "config/default.yaml", watchlist_file: str = None) -> dict:
     cfg = load_config(config_path) if os.path.exists(config_path) else {}
     c_hash = compute_config_hash(cfg)
 
@@ -30,10 +30,21 @@ def get_effective_config(config_path: str = "config/default.yaml") -> dict:
     c_safe = cfg.get("safeguards", {})
     c_rej = cfg.get("rejection_gate", {})
 
-    min_auto_score = int(c_qual.get("min_auto_entry_score", c_conf.get("min_auto_entry_score", 70)))
+    min_auto_score = int(c_conf.get("min_auto_entry_score", c_qual.get("min_auto_entry_score", 70)))
     stale_cap = int(c_safe.get("max_stale_data_seconds", c_risk.get("max_stale_data_seconds", 600)))
     conf_enabled = bool(c_conf.get("enabled", c_break.get("use_open_confirmation", False)))
     shorts_enabled = bool(c_break.get("allow_shorts", True))
+
+    universe_size = 0
+    if watchlist_file and os.path.exists(watchlist_file):
+        try:
+            with open(watchlist_file, "r", encoding="utf-8") as wf:
+                universe_size = sum(
+                    1 for ln in wf.read().splitlines()
+                    if ln.split("#")[0].strip()
+                )
+        except Exception:
+            universe_size = 0
 
     return {
         "config_file_path": config_path,
@@ -70,6 +81,7 @@ def get_effective_config(config_path: str = "config/default.yaml") -> dict:
                 "min_stop_pct": c_risk.get("min_stop_pct", 0.5),
                 "atr_multiplier": c_risk.get("atr_multiplier", 1.5),
             },
+            "universe_size": universe_size,
         },
     }
 

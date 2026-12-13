@@ -132,10 +132,16 @@ def create_log_bundle(
         "US": "config/profiles/us_production.yaml",
         "CRYPTO": "config/profiles/crypto_production.yaml",
     }
+    wl_map = {
+        "NSE": "config/nse_watchlist.txt",
+        "US": "config/us_watchlist.txt",
+        "CRYPTO": "config/crypto_watchlist.txt",
+    }
     cfg_path = profile_map.get(market_upper, "config/default.yaml")
     if not os.path.exists(cfg_path):
         cfg_path = "config/default.yaml"
-    cfg_snapshot = get_effective_config(config_path=cfg_path)
+    wl_path = wl_map.get(market_upper)
+    cfg_snapshot = get_effective_config(config_path=cfg_path, watchlist_file=wl_path)
     import json
     cfg_json = json.dumps(cfg_snapshot, indent=2)
     cfg_clean, count = redact_secrets(cfg_json)

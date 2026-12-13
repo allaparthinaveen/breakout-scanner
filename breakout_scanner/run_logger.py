@@ -601,7 +601,7 @@ def log_startup_snapshot(
     c_safe = cfg.get("safeguards", {})
     c_rej = cfg.get("rejection_gate", {})
 
-    min_auto_score = int(c_qual.get("min_auto_entry_score", c_conf.get("min_auto_entry_score", 70)))
+    min_auto_score = int(c_conf.get("min_auto_entry_score", c_qual.get("min_auto_entry_score", 70)))
     stale_cap = int(c_safe.get("max_stale_data_seconds", c_risk.get("max_stale_data_seconds", 600)))
     conf_enabled = bool(c_conf.get("enabled", c_break.get("use_open_confirmation", False)))
     shorts_enabled = bool(c_break.get("allow_shorts", True))
