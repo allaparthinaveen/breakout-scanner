@@ -133,9 +133,19 @@ class HeartbeatMonitor:
                     "data": data,
                 }
 
+            status_val = str(data.get("status", "HEALTHY")).upper()
+            if status_val in ("STOPPED", "DEGRADED", "ERROR", "FAILED"):
+                return {
+                    "healthy": False,
+                    "status": status_val,
+                    "age_seconds": round(age, 1),
+                    "message": f"Daemon heartbeat reports unhealthy status: {status_val}",
+                    "data": data,
+                }
+
             return {
                 "healthy": True,
-                "status": data.get("status", "HEALTHY"),
+                "status": status_val,
                 "age_seconds": round(age, 1),
                 "data": data,
             }

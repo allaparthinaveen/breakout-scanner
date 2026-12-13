@@ -1,0 +1,24 @@
+# Exclude local secrets, git metadata, caches, virtualenvs, and runtime/research artifacts from Docker images
+.env
+.env.*
+!.env.example
+.git/
+.gitignore
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+data/
+logs/
+backtest/
+analysis/
+options/
+reports/
+research/
+*.zip
+*.pdf
+*.key
+*_key*
+git_key

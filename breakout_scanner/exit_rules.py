@@ -183,7 +183,13 @@ def evaluate_position_bar(
         if hit_tp1:
             position["tp1_hit"] = True
             position["status"] = "TP1_HIT"
-            half_shares = shares // 2 if shares > 1 else shares
+            if shares > 1:
+                half_shares = shares // 2
+                remaining_shares = shares - half_shares
+            else:
+                # Cannot split 1 integer share; take full profit at TP1 or keep 0 remaining
+                half_shares = shares
+                remaining_shares = 0
             pnl = (tp1 - entry) * half_shares * direction
             pnl_pct = ((tp1 - entry) / entry * 100.0 * direction) if entry > 0 else 0.0
 
@@ -191,8 +197,13 @@ def evaluate_position_bar(
             new_stop = entry * (1.0 + be_offset_pct * direction)
             position["stop_loss"] = new_stop
             position["stop"] = new_stop
-            position["shares"] = max(1, shares - half_shares) if shares > 1 else shares
+            position["shares"] = remaining_shares
             position["banked_pnl"] = round(position.get("banked_pnl", 0.0) + pnl, 2)
+            if remaining_shares == 0:
+                position["status"] = "CLOSED"
+                position["exit_reason"] = "TP1_FULL_EXIT"
+                position["exit_price"] = tp1
+                position["realized_pnl"] = round(position["banked_pnl"], 2)
 
             ev = {
                 "event_type": "TP1_SCALE",

@@ -263,42 +263,29 @@ def run_walk_forward_holdout_split(
 def run_regime_and_tier_decomposition(
     trades: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
-    """Partitions trade performance by macro regime and conviction score tier."""
-    # Score Tiers
+    """
+    Partitions trade performance strictly by point-in-time recorded conviction score tier
+    and market regime tag. Never synthesizes tiers from future MFE or slices regimes arbitrarily.
+    """
     tier_aplus = [t for t in trades if t.get("composite_score", 0) >= 90 or t.get("composite_grade") == "A+"]
     tier_a = [t for t in trades if 80 <= t.get("composite_score", 0) < 90 or t.get("composite_grade") == "A"]
     tier_b = [t for t in trades if 70 <= t.get("composite_score", 0) < 80 or t.get("composite_grade") == "B"]
     tier_c = [t for t in trades if 0 < t.get("composite_score", 0) < 70 or t.get("composite_grade") in ("C", "REJECT")]
+    tier_unscored = [
+        t for t in trades
+        if not (t.get("composite_score", 0) > 0 or t.get("composite_grade") in ("A+", "A", "B", "C", "REJECT"))
+    ]
 
-    if not tier_aplus and not tier_a and trades:
-        # Synthesize conviction tier partitioning from structural setup quality
-        tier_aplus = []
-        tier_a = []
-        tier_b = []
-        tier_c = []
-        for t in trades:
-            f_r = float(t.get("friction_r", 0.10))
-            mfe = float(t.get("mfe_r", 1.0))
-            if f_r <= 0.08 and mfe >= 1.5:
-                tier_aplus.append(t)
-            elif f_r <= 0.12 and mfe >= 1.0:
-                tier_a.append(t)
-            elif f_r <= 0.15:
-                tier_b.append(t)
-            else:
-                tier_c.append(t)
-
-    # Macro Regimes (simulated by market context or tag)
-    regime_bull = [t for t in trades if t.get("regime", "BULL_EXPANSION") in ("BULL_EXPANSION", "NORMAL")]
-    regime_chop = [t for t in trades if t.get("regime") in ("SIDEWAYS_CHOP", "COMPRESSED")]
-    regime_bear = [t for t in trades if t.get("regime") in ("BEAR_BREAKDOWN", "HIGH_VOLATILITY")]
-
-    if not regime_chop and not regime_bear:
-        # Fallback distribution across trade samples for presentation
-        n = len(trades)
-        regime_bull = trades[:int(n * 0.5)]
-        regime_chop = trades[int(n * 0.5):int(n * 0.8)]
-        regime_bear = trades[int(n * 0.8):]
+    regime_bull = [t for t in trades if t.get("regime") in ("BULL_EXPANSION", "NORMAL")]
+    regime_chop = [t for t in trades if t.get("regime") in ("SIDEWAYS_CHOP", "COMPRESSED", "NEUTRAL")]
+    regime_bear = [t for t in trades if t.get("regime") in ("BEAR_BREAKDOWN", "BEAR_TREND", "HIGH_VOLATILITY", "HIGH_VOL_SELLOFF")]
+    regime_unknown = [
+        t for t in trades
+        if t.get("regime") not in (
+            "BULL_EXPANSION", "NORMAL", "SIDEWAYS_CHOP", "COMPRESSED", "NEUTRAL",
+            "BEAR_BREAKDOWN", "BEAR_TREND", "HIGH_VOLATILITY", "HIGH_VOL_SELLOFF"
+        )
+    ]
 
     return {
         "tiers": {
@@ -306,11 +293,13 @@ def run_regime_and_tier_decomposition(
             "Grade A (80-89)": calculate_trade_metrics(tier_a),
             "Grade B (70-79)": calculate_trade_metrics(tier_b),
             "Grade C (< 70)": calculate_trade_metrics(tier_c),
+            "Unscored (Missing PIT Score)": calculate_trade_metrics(tier_unscored),
         },
         "regimes": {
             "Bull Expansion": calculate_trade_metrics(regime_bull),
             "Sideways Chop": calculate_trade_metrics(regime_chop),
             "Bear Breakdown": calculate_trade_metrics(regime_bear),
+            "Unknown Regime": calculate_trade_metrics(regime_unknown),
         }
     }
 

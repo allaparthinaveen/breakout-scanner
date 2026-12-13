@@ -342,44 +342,64 @@ class SessionScheduler:
                     "text": chunk,
                     "parse_mode": "HTML"
                 }
-                t0 = time.time()
-                try:
-                    res = requests.post(url, json=payload, timeout=10)
-                    lat_ms = (time.time() - t0) * 1000.0
+                chunk_sent = False
+                for attempt in range(1, 3):
+                    t0 = time.time()
                     try:
-                        from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id
-                        log_telegram_send(
-                            bot_label=mask_token(token),
-                            chat_label=mask_chat_id(chat_id),
-                            message_type="signal" if ("SCAN_REPORT" in message or "SECTION" in message) else "alert",
-                            chunk_count=len(chunks),
-                            http_status=res.status_code,
-                            latency_ms=lat_ms,
-                            error_text=res.text if not res.ok else None,
-                            market=self.market_id,
-                        )
-                    except Exception:
-                        pass
-                    if not res.ok:
-                        self.logger.error(f"Failed to dispatch Telegram message to {chat_id} via bot {token[:8]}...: {res.status_code} {res.text}")
-                        all_sent = False
-                except Exception as e:
-                    lat_ms = (time.time() - t0) * 1000.0
-                    try:
-                        from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id
-                        log_telegram_send(
-                            bot_label=mask_token(token),
-                            chat_label=mask_chat_id(chat_id),
-                            message_type="alert",
-                            chunk_count=len(chunks),
-                            http_status=getattr(getattr(e, "response", None), "status_code", None),
-                            latency_ms=lat_ms,
-                            error_text=str(e),
-                            market=self.market_id,
-                        )
-                    except Exception:
-                        pass
-                    self.logger.error(f"Failed to dispatch Telegram message to {chat_id}: {e}")
+                        res = requests.post(url, json=payload, timeout=10)
+                        lat_ms = (time.time() - t0) * 1000.0
+                        try:
+                            from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id
+                            log_telegram_send(
+                                bot_label=mask_token(token),
+                                chat_label=mask_chat_id(chat_id),
+                                message_type="signal" if ("SCAN_REPORT" in message or "SECTION" in message) else "alert",
+                                chunk_count=len(chunks),
+                                http_status=res.status_code,
+                                latency_ms=lat_ms,
+                                error_text=res.text if not res.ok else None,
+                                market=self.market_id,
+                            )
+                        except Exception:
+                            pass
+                        if res.ok:
+                            chunk_sent = True
+                            break
+                        if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                            time.sleep(1.0)
+                            continue
+                        try:
+                            from breakout_scanner.run_logger import mask_token, mask_chat_id, redact_secrets
+                            safe_body, _ = redact_secrets(res.text[:300])
+                            self.logger.error(
+                                f"Failed to dispatch Telegram message to {mask_chat_id(chat_id)} "
+                                f"via {mask_token(token)}: {res.status_code} {safe_body}"
+                            )
+                        except Exception:
+                            self.logger.error(f"Failed to dispatch Telegram message: HTTP {res.status_code}")
+                        break
+                    except Exception as e:
+                        lat_ms = (time.time() - t0) * 1000.0
+                        try:
+                            from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id, redact_secrets
+                            safe_err, _ = redact_secrets(str(e))
+                            log_telegram_send(
+                                bot_label=mask_token(token),
+                                chat_label=mask_chat_id(chat_id),
+                                message_type="alert",
+                                chunk_count=len(chunks),
+                                http_status=getattr(getattr(e, "response", None), "status_code", None),
+                                latency_ms=lat_ms,
+                                error_text=safe_err,
+                                market=self.market_id,
+                            )
+                        except Exception:
+                            safe_err = type(e).__name__
+                        if attempt < 2:
+                            time.sleep(1.0)
+                            continue
+                        self.logger.error(f"Failed to dispatch Telegram message: {safe_err}")
+                if not chunk_sent:
                     all_sent = False
         return all_sent
 
@@ -545,7 +565,8 @@ class SessionScheduler:
         setups = self.scanner.scan(symbols, period="60d", interval="1h", scan_id=scan_id, market=self.market_id, auto_flush=False)
 
         # Persistent Portfolio State: Mark-to-market and exit check (P0-4 & P1-3)
-        exit_events = self.portfolio_state.update_market_data(setups)
+        scan_dfs = getattr(self.scanner, "last_scan_dfs", None)
+        exit_events = self.portfolio_state.update_market_data(setups, symbol_dfs=scan_dfs, cfg=self.cfg)
 
         # Re-check daily loss circuit breaker post-MTM update
         if not self.safeguards.check_daily_loss_limit(account_size, portfolio_state=self.portfolio_state):
@@ -578,7 +599,12 @@ class SessionScheduler:
                         s.is_next_session_candidate = True
 
         open_positions = self.portfolio_state.get_open_positions()
-        slate = self.pipeline.evaluate_setups(setups, total_scanned=len(symbols), open_positions=open_positions)
+        slate = self.pipeline.evaluate_setups(
+            setups,
+            total_scanned=len(symbols),
+            open_positions=open_positions,
+            realized_daily_pnl=self.portfolio_state.realized_daily_pnl,
+        )
         
         fresh_alerts_sent = 0
         duplicates_skipped = 0
@@ -753,12 +779,7 @@ class SessionScheduler:
                     # Update delivery status to DELIVERED
                     self.portfolio_state.update_delivery_status(approved_opened_symbols, "DELIVERED")
                 else:
-                    self.logger.warning(f"⚠️ Telegram dispatch failed for {report_signature}, recorded locally.")
-                    self.deduplicator.record_alert(report_signature, {
-                        "market": market_label,
-                        "active_count": len(active_setups),
-                        "delivery_failed": True
-                    })
+                    self.logger.warning(f"⚠️ Telegram dispatch failed for {report_signature}; NOT locking dedup so retry can occur.")
                     # Update delivery status to FAILED
                     self.portfolio_state.update_delivery_status(approved_opened_symbols, "FAILED")
 

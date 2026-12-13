@@ -324,12 +324,21 @@ class CloudDaemonRunner:
                         except Exception:
                             pass
                         if not res.ok:
-                            self.logger.error(f"❌ Failed to dispatch 40-minute Telegram heartbeat to {cid} via bot {token[:8]}...: {res.status_code} {res.text}")
+                            try:
+                                from breakout_scanner.run_logger import mask_token, mask_chat_id, redact_secrets
+                                safe_body, _ = redact_secrets(res.text[:300])
+                                self.logger.error(
+                                    f"❌ Failed to dispatch 40-minute Telegram heartbeat to {mask_chat_id(cid)} "
+                                    f"via {mask_token(token)}: {res.status_code} {safe_body}"
+                                )
+                            except Exception:
+                                self.logger.error(f"❌ Failed to dispatch 40-minute Telegram heartbeat: HTTP {res.status_code}")
                             all_sent = False
                     except Exception as e:
                         lat_ms = (time.time() - t0) * 1000.0
                         try:
-                            from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id
+                            from breakout_scanner.run_logger import log_telegram_send, mask_token, mask_chat_id, redact_secrets
+                            safe_err, _ = redact_secrets(str(e))
                             log_telegram_send(
                                 bot_label=mask_token(token),
                                 chat_label=mask_chat_id(cid),
@@ -337,12 +346,12 @@ class CloudDaemonRunner:
                                 chunk_count=1,
                                 http_status=getattr(getattr(e, "response", None), "status_code", None),
                                 latency_ms=lat_ms,
-                                error_text=str(e),
+                                error_text=safe_err,
                                 market="ALL",
                             )
                         except Exception:
-                            pass
-                        self.logger.error(f"❌ Failed to dispatch 40-minute Telegram heartbeat to {cid}: {e}")
+                            safe_err = type(e).__name__
+                        self.logger.error(f"❌ Failed to dispatch 40-minute Telegram heartbeat: {safe_err}")
                         all_sent = False
 
                 if all_sent:
@@ -526,6 +535,32 @@ class CloudDaemonRunner:
 
         schedule.every().day.at("00:15", "UTC").do(run_nightly_outcome_tracking)
         self.logger.info("🌙 Scheduled nightly What-If outcome evaluation at 00:15 UTC (background async thread)")
+
+        # Optional Feature-Flagged Overnight & Pre-Market US Intelligence Schedule (default OFF)
+        try:
+            from breakout_scanner.overnight_intelligence import OvernightIntelligenceConfig
+            oi_cfg = OvernightIntelligenceConfig.from_yaml("config/overnight_intelligence.yaml")
+            if oi_cfg.enabled and "US" in self.markets:
+                from premarket_scan import run_open_confirmation_cycle, run_premarket_cycle
+
+                def _run_premarket_job():
+                    try:
+                        run_premarket_cycle(notify=True, dry_run=False)
+                    except Exception as exc:
+                        self.logger.error(f"⚠️ Pre-market intelligence scan failed: {exc}")
+
+                def _run_open_confirm_job():
+                    try:
+                        run_open_confirmation_cycle(notify=True, dry_run=False)
+                    except Exception as exc:
+                        self.logger.error(f"⚠️ Market-open confirmation failed: {exc}")
+
+                for et_slot in ("07:30", "08:30", "09:05"):
+                    schedule.every().day.at(et_slot, "America/New_York").do(_run_premarket_job)
+                schedule.every().day.at("09:46", "America/New_York").do(_run_open_confirm_job)
+                self.logger.info("🌅 Scheduled US Pre-Market Intelligence scans at 07:30, 08:30, 09:05 ET + Open Confirmation at 09:46 ET")
+        except Exception as exc:
+            self.logger.warning(f"Optional overnight intelligence hook skipped: {exc}")
 
         # Periodic telemetry pulse every 10 minutes (keeps local disk telemetry fresh during deep sleep)
         schedule.every(10).minutes.do(lambda: self.heartbeat.beat(force=True))

@@ -101,8 +101,13 @@ class PortfolioStateManager:
             return
 
         try:
-            with open(self.state_file, "r") as f:
-                data = json.load(f)
+            with open(self.lock_file, "w") as lock_f:
+                self._acquire_lock(lock_f)
+                try:
+                    with open(self.state_file, "r") as f:
+                        data = json.load(f)
+                finally:
+                    self._release_lock(lock_f)
 
             saved_date = data.get("date", today_str)
             self.active_positions = data.get("active_positions", {})
@@ -159,6 +164,8 @@ class PortfolioStateManager:
                 try:
                     with open(tmp_path, "w") as f:
                         json.dump(data, f, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
                     os.replace(tmp_path, self.state_file)
                 finally:
                     self._release_lock(lock_f)
@@ -385,7 +392,7 @@ class PortfolioStateManager:
                 emitted = evaluate_position_bar(pos, bar, cfg=pos_cfg)
                 for ev in emitted:
                     ev_type = ev.get("event_type", "EXIT")
-                    if ev_type in ("STOP_LOSS", "BREAKEVEN_STOP", "FAILED_BREAKOUT", "TP2_EXIT", "TIME_EXIT", "TP1_SCALE"):
+                    if ev_type in ("STOP_LOSS", "BREAKEVEN_STOP", "FAILED_BREAKOUT", "TP2_EXIT", "TIME_EXIT", "TIME_STOP_10D", "TP1_SCALE"):
                         exit_events.append(TradeExitEvent(
                             symbol=sym,
                             event_type=ev_type,

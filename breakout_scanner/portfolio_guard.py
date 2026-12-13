@@ -253,17 +253,20 @@ class DailyRiskBudgetEngine:
         self,
         setups: List[Setup],
         open_positions: Optional[List[dict]] = None,
+        realized_daily_pnl: float = 0.0,
     ) -> TradeSlate:
         """
         Generates the institutional TradeSlate by applying correlation filtering,
         risk budget constraints, and exact position sizing.
+        Realized daily losses reduce the remaining daily risk budget.
         """
         open_positions = open_positions or []
         max_daily_dollar_risk = self.account_equity * (self.max_daily_risk_pct / 100.0)
         max_sector_capital = self.account_equity * (self.max_sector_allocation_pct / 100.0)
 
         current_active_count = len(open_positions)
-        current_daily_risk = sum(float(p.get("dollar_risk", 0.0)) for p in open_positions)
+        realized_loss_used = abs(min(0.0, float(realized_daily_pnl or 0.0)))
+        current_daily_risk = sum(float(p.get("dollar_risk", 0.0)) for p in open_positions) + realized_loss_used
         sector_capital_used: Dict[str, float] = {}
         for p in open_positions:
             sec = p.get("sector") or "Broad Market"

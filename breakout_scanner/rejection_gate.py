@@ -44,6 +44,7 @@ class TradeRejectionGate:
         self.enforce_anti_chase = bool(gate_cfg.get("enforce_anti_chase", True))
         self.max_extension_pct = float(gate_cfg.get("max_extension_pct", 1.0))
         self.max_failed_breakouts = gate_cfg.get("max_failed_breakouts_in_base", None)
+        self.use_statutory_friction = bool(gate_cfg.get("use_statutory_friction", False))
 
         self.friction_engine = MarketFrictionEngine(cfg)
 
@@ -97,7 +98,7 @@ class TradeRejectionGate:
                         details={"rr_ratio": rr_ratio, "min_rr": self.min_rr_ratio}
                     ))
 
-            # 5. Excessive Friction (> 0.15R)
+            # 5. Excessive Friction (> max_friction_r)
             friction_breakdown = self.friction_engine.calculate_round_trip_friction(
                 symbol=setup.symbol,
                 entry=setup.entry,
@@ -105,7 +106,12 @@ class TradeRejectionGate:
                 shares=100.0,
                 atr=setup.atr
             )
-            friction_r = setup.friction_r if setup.friction_r is not None else friction_breakdown.friction_r
+            if setup.friction_r is None:
+                friction_r = float(friction_breakdown.friction_r)
+            elif self.use_statutory_friction:
+                friction_r = max(float(setup.friction_r), float(friction_breakdown.friction_r))
+            else:
+                friction_r = float(setup.friction_r)
             if friction_r > (self.max_friction_r + 1e-4):
                 rejections.append(RejectionDecision(
                     approved=False,

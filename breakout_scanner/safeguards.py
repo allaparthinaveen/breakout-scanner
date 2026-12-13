@@ -142,19 +142,22 @@ class ProductionSafeguards:
     def check_liquidity_spread(self, symbol: str, bid: float, ask: float, volume: float) -> bool:
         """
         Prevents entering trades during flash crashes, low liquidity, or widened spreads.
+        Reads safeguards.* thresholds first, falling back to risk.* for backward compatibility.
         """
         spread_pct = ((ask - bid) / ask) * 100 if ask > 0 else 999.0
-        max_spread_pct = self.cfg.get('risk', {}).get('max_spread_pct', 0.5)
-        
+        safeguards_cfg = self.cfg.get('safeguards', {}) or {}
+        risk_cfg = self.cfg.get('risk', {}) or {}
+        max_spread_pct = float(safeguards_cfg.get('max_spread_pct', risk_cfg.get('max_spread_pct', 0.5)))
+
         if spread_pct > max_spread_pct:
             logger.warning(f"⚠️ Spread too wide for {symbol}: {spread_pct:.2f}% (Max: {max_spread_pct}%)")
             return False
-            
-        min_volume = self.cfg.get('risk', {}).get('min_liquidity_volume', 10000)
+
+        min_volume = float(safeguards_cfg.get('min_liquidity_volume', risk_cfg.get('min_liquidity_volume', 10000)))
         if volume < min_volume:
             logger.warning(f"⚠️ Volume too low for {symbol}: {volume} (Min: {min_volume})")
             return False
-            
+
         return True
         
     def pre_trade_validation(

@@ -72,6 +72,7 @@ class MultiSymbolScanner:
         actual_start_dt = datetime.now(timezone.utc)
         start_mono = time.time()
         self.last_symbol_traces: List[Dict[str, Any]] = []
+        self.last_scan_dfs: Dict[str, pd.DataFrame] = {}
         observed_bar_starts: List[str] = []
         error_type_counts: Dict[str, int] = {}
         stage_durations = {"fetch": 0.0, "engine": 0.0, "enrich": 0.0, "score": 0.0, "slate": 0.0}
@@ -155,6 +156,8 @@ class MultiSymbolScanner:
 
             try:
                 df = self.provider.candles(symbol, period, interval)
+                if df is not None and not df.empty:
+                    self.last_scan_dfs[symbol] = df
             except Exception as e:
                 fetch_err_cls = type(e).__name__
                 fetch_err_msg = str(e)
@@ -593,11 +596,10 @@ class MultiSymbolScanner:
         expected_bar = None
         stale_flag = "OK"
         try:
-            from breakout_scanner.market_session import STANDARD_MARKET_CONFIGS, MarketSessionConfig
+            from breakout_scanner.market_session import STANDARD_MARKET_CONFIGS, MarketSessionManager
             if market_id in STANDARD_MARKET_CONFIGS:
                 cfg_session = STANDARD_MARKET_CONFIGS[market_id]
-                from breakout_scanner.market_session import MarketSession
-                session = MarketSession(cfg_session)
+                session = MarketSessionManager(cfg_session)
                 last_closed = session.get_last_closed_candle(actual_start_dt, timeframe="1h")
                 if last_closed is not None:
                     expected_bar = last_closed.isoformat()
@@ -689,6 +691,7 @@ class MultiSymbolScanner:
 
         rss_mb = 0.0
         try:
+            import sys
             import resource
             max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             rss_mb = round(max_rss / (1024 * 1024), 2) if sys.platform == "darwin" else round(max_rss / 1024, 2)

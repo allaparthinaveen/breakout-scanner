@@ -170,11 +170,13 @@ class YFinanceProvider(MarketDataProvider):
         self,
         symbol: str,
         fallback_price: float = None,
-        atr: float = None
+        atr: float = None,
+        allow_synthetic_fallback: bool = True,
     ) -> dict:
         """
-        Retrieves real-time quote metrics (bid, ask, last_price, volume) for execution validation (P1-1).
-        When live books are missing or after hours, synthesizes effective spread from volatility microstructure.
+        Retrieves quote metrics (bid, ask, last_price, volume) for execution validation (P1-1).
+        Explicitly tags whether bid/ask and volume are LIVE, SYNTHETIC, or UNAVAILABLE.
+        When allow_synthetic_fallback=False, never fabricates bid/ask spreads or volume.
         """
         bid = None
         ask = None
@@ -224,8 +226,14 @@ class YFinanceProvider(MarketDataProvider):
         if last_price is None and fallback_price is not None:
             last_price = fallback_price
 
-        # Synthetic spread fallback if bid or ask is missing, inverted, or zero
-        if (bid is None or ask is None or bid <= 0 or ask <= 0 or bid >= ask) and last_price and last_price > 0:
+        has_live_book = (
+            bid is not None and ask is not None and bid > 0 and ask > 0 and bid < ask
+        )
+        is_synthetic_spread = False
+        quote_data_status = "LIVE" if has_live_book else "UNAVAILABLE"
+
+        # Synthetic spread fallback only when explicitly permitted for legacy callers
+        if not has_live_book and allow_synthetic_fallback and last_price and last_price > 0:
             if atr is not None and atr > 0:
                 spread_pct = max(0.05, 0.05 * (atr / last_price) * 100.0)
             else:
@@ -234,16 +242,24 @@ class YFinanceProvider(MarketDataProvider):
             half_spread = (spread_pct / 200.0) * last_price
             bid = round(last_price - half_spread, 4)
             ask = round(last_price + half_spread, 4)
+            is_synthetic_spread = True
+            quote_data_status = "SYNTHETIC"
 
-        spread_pct = 0.0
-        if bid and ask and ask > 0:
+        spread_pct = None
+        if bid and ask and ask > 0 and bid < ask:
             spread_pct = round(((ask - bid) / ask) * 100.0, 3)
+
+        volume_data_status = "LIVE" if volume is not None else ("SYNTHETIC" if allow_synthetic_fallback else "UNAVAILABLE")
+        resolved_volume = volume if volume is not None else (100000.0 if allow_synthetic_fallback else None)
 
         return {
             "symbol": symbol,
             "last_price": last_price,
             "bid": bid,
             "ask": ask,
-            "volume": volume if volume is not None else 100000.0,
-            "spread_pct": spread_pct,
+            "volume": resolved_volume,
+            "spread_pct": spread_pct if spread_pct is not None else (0.0 if allow_synthetic_fallback else None),
+            "is_synthetic_spread": is_synthetic_spread,
+            "quote_data_status": quote_data_status,
+            "volume_data_status": volume_data_status,
         }

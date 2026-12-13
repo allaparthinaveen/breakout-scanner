@@ -745,10 +745,11 @@ def format_instant_alert_html(setup: Setup, timeframe: str = "1H", allocation: O
     dir_emoji = "🟢" if is_buy else "🔴"
     action_type = "RETEST HOLD" if setup.retest_confirmed else ("BREAKOUT" if is_buy else "BREAKDOWN")
     
+    sym_esc = html.escape(str(setup.symbol))
     headline_icon = "🚨" if not setup.retest_confirmed else "🔄"
-    headline = f"{headline_icon} <b>FRESH {action_type} DETECTED: {setup.symbol}</b>"
+    headline = f"{headline_icon} <b>FRESH {action_type} DETECTED: {sym_esc}</b>"
     
-    grade_str = f"{setup.composite_grade} [{setup.composite_score}]" if setup.composite_grade else "N/A"
+    grade_str = html.escape(f"{setup.composite_grade} [{setup.composite_score}]" if setup.composite_grade else "N/A")
     entry_str = format_price(setup.entry)
     stop_str = format_price(setup.stop)
     cp_str = format_price(setup.current_price)
@@ -758,10 +759,10 @@ def format_instant_alert_html(setup: Setup, timeframe: str = "1H", allocation: O
         headline,
         "<i>Breakout candidate (manual review) — paper only</i>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"💎 <b>{setup.symbol}</b>  •  {dir_emoji} <b>{dir_badge} [{action_type}]</b>",
+        f"💎 <b>{sym_esc}</b>  •  {dir_emoji} <b>{dir_badge} [{action_type}]</b>",
         f"• <b>Entry:</b> <code>{entry_str}</code> | <b>Stop:</b> <code>{stop_str}</code> | <b>Risk:</b> <code>{risk_str}</code>",
         f"• <b>Checklist Ref (non-predictive):</b> <code>{grade_str}</code>" + ("  •  ⭐ <b>1D Macro</b>" if setup.htf_confirmed else ""),
-        f"• <b>Triggered:</b> <i>Just now ({timeframe} candle close)</i>",
+        f"• <b>Triggered:</b> <i>Just now ({html.escape(str(timeframe))} candle close)</i>",
         f"• <b>Current Price:</b> <code>{cp_str}</code>",
     ]
 
@@ -778,9 +779,9 @@ def format_instant_alert_html(setup: Setup, timeframe: str = "1H", allocation: O
     if setup.rvol is not None:
         context_bullets.append(f"<code>Vol: {setup.rvol:.1f}x RVOL</code>")
     if setup.sector_name:
-        trend = f" {setup.rs_trend}" if setup.rs_trend else ""
+        trend = f" {html.escape(str(setup.rs_trend))}" if setup.rs_trend else ""
         rs_pct = f" RS: {setup.sector_rs_pct:+.1f}%" if setup.sector_rs_pct is not None else ""
-        context_bullets.append(f"<code>{setup.sector_name}{rs_pct}{trend}</code>")
+        context_bullets.append(f"<code>{html.escape(str(setup.sector_name))}{rs_pct}{trend}</code>")
 
     if context_bullets:
         lines.append("• <b>Context:</b> " + " | ".join(context_bullets))
@@ -827,7 +828,7 @@ def format_daily_briefing_html(
             )
             vol_str = f" | Vol: <code>{s.rvol:.1f}x</code>" if s.rvol is not None else ""
             card = (
-                f"🎯 <b>{s.symbol}</b>  {dir_emoji} <b>{dir_str}</b>\n"
+                f"🎯 <b>{html.escape(str(s.symbol))}</b>  {dir_emoji} <b>{dir_str}</b>\n"
                 f"• <b>Price:</b> <code>{format_price(s.current_price)}</code> | <b>In:</b> <code>{format_price(s.entry)}</code> | <b>SL:</b> <code>{format_price(s.stop)}</code>{vol_str}\n"
                 f"• <b>Status:</b> {status}\n"
             )
@@ -848,7 +849,7 @@ def format_daily_briefing_html(
                 f"🛑 <b>[TP1 HIT: {pnl_val}]</b>" if s.is_tp1_reached else f"⚠️ <b>[EXTENDED: {pnl_val}]</b>"
             )
             card = (
-                f"🔄 <b>{s.symbol}</b>  {dir_emoji} <b>{dir_str} [RETEST]</b>\n"
+                f"🔄 <b>{html.escape(str(s.symbol))}</b>  {dir_emoji} <b>{dir_str} [RETEST]</b>\n"
                 f"• <b>Price:</b> <code>{format_price(s.current_price)}</code> | <b>In:</b> <code>{format_price(s.entry)}</code> | <b>SL:</b> <code>{format_price(s.stop)}</code>\n"
                 f"• <b>Status:</b> {status}\n"
             )
@@ -868,7 +869,7 @@ def format_daily_briefing_html(
             res_str = format_price(s.resistance)
             sup_str = format_price(s.support)
             lines.append(
-                f"• <b>{s.symbol:8}</b> | {w_str}{coil_str}{vdu_str}{htf_str}\n"
+                f"• <b>{html.escape(str(s.symbol)):8}</b> | {w_str}{coil_str}{vdu_str}{htf_str}\n"
                 f"  <i>Range:</i> <code>{sup_str} – {res_str}</code>"
             )
     else:
@@ -877,7 +878,7 @@ def format_daily_briefing_html(
     if idle:
         lines.append("")
         lines.append("💤 <b>IDLE / FAILED</b>")
-        lines.append("<code>" + ", ".join([s.symbol for s in idle]) + "</code>")
+        lines.append("<code>" + html.escape(", ".join([str(s.symbol) for s in idle])) + "</code>")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
@@ -901,7 +902,7 @@ def format_actionable_slate_html(slate: Any) -> str:
 
     lines = [
         "🏛️ <b>INSTITUTIONAL ACTIONABLE SLATE</b>",
-        f"📋 <i>Profile: {profile} | {now_str}</i>",
+        f"📋 <i>Profile: {html.escape(str(profile))} | {now_str}</i>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"💰 <b>Equity:</b> <code>${equity:,.0f}</code> | <b>Risk Cap:</b> <code>${risk_cap:,.0f} ({risk_pct:.1f}%)</code>",
         f"📊 <b>Allocated Risk:</b> <code>${allocated_risk:,.2f}</code> | <b>Slots:</b> <code>{open_slots}/{max_slots}</code>",
@@ -941,7 +942,7 @@ def format_actionable_slate_html(slate: Any) -> str:
         lines.append("────────────────────")
         for s in suppressed:
             sym = html.escape(s.symbol)
-            lines.append(f"• <b>{sym}</b>: <i>{s.reason}</i>")
+            lines.append(f"• <b>{sym}</b>: <i>{html.escape(str(s.reason))}</i>")
 
     rejected = getattr(slate, "rejected_trades", [])
     if rejected:
@@ -950,7 +951,7 @@ def format_actionable_slate_html(slate: Any) -> str:
         lines.append("────────────────────")
         for r in rejected:
             sym = html.escape(r.symbol)
-            lines.append(f"• <b>{sym}</b> [<code>{r.rejection_code}</code>]: <i>{r.reason}</i>")
+            lines.append(f"• <b>{sym}</b> [<code>{html.escape(str(r.rejection_code))}</code>]: <i>{html.escape(str(r.reason))}</i>")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)

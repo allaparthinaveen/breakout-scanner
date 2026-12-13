@@ -1,0 +1,9 @@
+# BEGIN breakout-scanner-paper (Shadow Paper-Trading — US EST Winter Schedule in SGT)
+# Zero live orders, zero production Telegram alerts; skips NYSE holidays automatically.
+PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin
+30 20 * * 1-5 /Users/naveenallaparthi/github/breakout-scanner/scripts/run_paper_cron.sh premarket
+30 21 * * 1-5 /Users/naveenallaparthi/github/breakout-scanner/scripts/run_paper_cron.sh premarket
+5 22 * * 1-5 /Users/naveenallaparthi/github/breakout-scanner/scripts/run_paper_cron.sh premarket
+46 22 * * 1-5 /Users/naveenallaparthi/github/breakout-scanner/scripts/run_paper_cron.sh confirm
+0 6 * * 2-6 /Users/naveenallaparthi/github/breakout-scanner/scripts/run_paper_cron.sh evaluate
+# END breakout-scanner-paper

@@ -336,6 +336,7 @@ class SlatePipeline:
         setups: List[Setup],
         total_scanned: Optional[int] = None,
         open_positions: Optional[List[dict]] = None,
+        realized_daily_pnl: float = 0.0,
     ) -> ActionableSlate:
         """
         Pure pipeline evaluation from a collection of Setup candidate objects.
@@ -388,6 +389,7 @@ class SlatePipeline:
         trade_slate = self.risk_budget_engine.allocate_slate(
             pre_qualified_setups,
             open_positions=open_positions,
+            realized_daily_pnl=realized_daily_pnl,
         )
 
         selected_allocations: List[PositionAllocation] = []

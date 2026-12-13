@@ -1,0 +1,70 @@
+# Overnight & Pre-Market US Stock Swing Intelligence Configuration
+# Feature-flagged OFF by default for 100% backward compatibility with existing scanner.
+# Set enabled: true (or env OVERNIGHT_INTELLIGENCE_ENABLED=true) to activate.
+
+overnight_intelligence:
+  enabled: false
+  market: "US"
+  watchlist_file: "config/us_watchlist.txt"
+  base_scanner_profile: "config/profiles/us_production.yaml"
+  market_timezone: "America/New_York"
+  display_timezone: "Asia/Singapore"
+
+  dollar_targets:
+    targets_usd: [5.0, 7.5, 10.0]
+    holding_days_min: 2
+    holding_days_max: 5
+    max_atr_multiple_5d: 2.5
+    max_move_consumed_ratio: 0.60      # >60% of expected 5d move gone -> LATE_CHASE / MOVE_EXHAUSTED
+    min_remaining_rr: 1.5
+    min_remaining_atr_ratio: 0.45
+    hard_reject_below_dollar_target: false   # Score & label $5/$7.50/$10 feasibility without hard-rejecting solely on dollar target
+    hard_reject_min_dollar_target: 5.0
+
+  pre_trigger:
+    proximity_tiers_pct: [5.0, 3.0, 1.0, 0.0]
+    alert_db_path: "data/premarket_alerts.sqlite"
+    max_alert_age_minutes: 360
+    stale_quote_max_age_seconds: 300
+    premarket_start_et: "04:00"
+    regular_open_et: "09:30"
+    regular_close_et: "16:00"
+    afterhours_end_et: "20:00"
+    overnight_start_et: "20:00"
+
+  liquidity:
+    max_spread_pct: 0.50
+    min_avg_daily_volume: 500000
+    min_premarket_volume: 25000
+    min_premarket_rvol: 1.25
+    require_live_quotes_for_confirmed: true
+
+  news:
+    max_article_age_hours: 36
+    max_articles_per_symbol: 8
+    headline_similarity_threshold: 0.72
+    allow_news_only_signals: false     # Non-negotiable: news alone NEVER creates BUY/SELL
+
+  ranking:
+    weights:
+      technical_setup: 20.0
+      remaining_upside: 18.0
+      news_catalyst: 14.0
+      premarket_momentum: 10.0
+      relative_volume: 8.0
+      resistance_overhead: 8.0
+      market_sector_alignment: 8.0
+      liquidity: 6.0
+      risk_reward: 8.0
+    late_chase_penalty_max: 25.0
+    missing_data_confidence_penalty: 12.0
+    min_score_to_alert: 65.0
+    max_daily_alerts: 5                # Target 2-5 high-conviction opportunities/day (0 is valid)
+
+  providers:
+    quote_providers: ["alpaca", "longbridge", "yfinance"]
+    news_providers: ["finnhub", "alpaca", "longbridge"]
+    ohlcv_provider: "yfinance"
+    alpaca_feed: "iex"                 # iex (free) | sip (paid consolidated) | overnight
+    longbridge_enable_overnight: true
+    request_timeout_sec: 10.0

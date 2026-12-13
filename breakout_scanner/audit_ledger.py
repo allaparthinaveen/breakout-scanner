@@ -383,16 +383,37 @@ def record_forward_test_ledger(
         existing_signals[signal_id] = record
         records_written += 1
 
-    if records_modified:
-        tmp_ledger_path = ledger_path + ".tmp"
-        all_records = existing_records + new_records
-        with open(tmp_ledger_path, "w", encoding="utf-8") as f:
-            for rec in all_records:
-                f.write(json.dumps(rec) + "\n")
-        os.replace(tmp_ledger_path, ledger_path)
-    elif new_records:
-        with open(ledger_path, "a", encoding="utf-8") as f:
-            for rec in new_records:
-                f.write(json.dumps(rec) + "\n")
+    lock_path = ledger_path + ".lock"
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    def _write_locked():
+        if records_modified:
+            tmp_ledger_path = ledger_path + ".tmp"
+            all_records = existing_records + new_records
+            with open(tmp_ledger_path, "w", encoding="utf-8") as f:
+                for rec in all_records:
+                    f.write(json.dumps(rec) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_ledger_path, ledger_path)
+        elif new_records:
+            with open(ledger_path, "a", encoding="utf-8") as f:
+                for rec in new_records:
+                    f.write(json.dumps(rec) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+    if fcntl is not None:
+        with open(lock_path, "w", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            try:
+                _write_locked()
+            finally:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+    else:
+        _write_locked()
 
     return records_written
