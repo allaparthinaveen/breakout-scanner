@@ -419,3 +419,71 @@ def test_a5e_contraction_setup_never_gets_missing_structural_stop():
     dec = gate.evaluate_setup(s_cont)
     assert dec.approved is True
     assert dec.rejection_code is None
+
+
+def test_a6_eod_daily_health_check_pass_and_config_hash_fail(tmp_path):
+    """
+    A6: EOD summary generates a Daily Health Check with scan duration, completeness, 429s,
+    Telegram delivery, funnel counts, approved/rejected/shadow counts, and PASS/FAIL lines
+    for renderer-vs-slate consistency and config-hash match.
+    """
+    import json
+    from scripts.eod_summary import generate_eod_summary, format_eod_markdown
+
+    day_dir = tmp_path / "2026-12-10"
+    day_dir.mkdir(parents=True, exist_ok=True)
+    ledger_p = tmp_path / "forward_test_ledger.jsonl"
+
+    # Matching config hash case -> PASS
+    (day_dir / "events.jsonl").write_text(
+        json.dumps({"event": "daemon_start", "market": "US", "config_hash": "abc123456789"}) + "\n"
+        + json.dumps({"event": "telegram_send", "market": "US", "level": "INFO", "http_status": 200}) + "\n"
+    )
+    (day_dir / "scan_summary.jsonl").write_text(
+        json.dumps({
+            "scan_id": "s1", "market": "US", "start_delay_seconds": 1.2, "duration_s": 14.5,
+            "completeness_pct": 99.5, "symbols_with_data": 214, "symbols_total": 215, "aborted": False,
+            "funnel_counts": {"with_data": 214, "trend_ok": 80, "base_ok": 30, "contraction": 10, "breakout": 2, "passed_quality": 2, "passed_friction": 1, "approved": 1},
+        }) + "\n"
+    )
+    (day_dir / "symbol_trace.jsonl").write_text(
+        json.dumps({
+            "scan_id": "s1", "market": "US", "symbol": "NVDA",
+            "engine": {"state_after": "BUY", "all_gates": {"trend_sma50": True}},
+            "score": {"composite_score": 92, "grade": "A+"},
+            "gates/slate": {"status": "APPROVED", "code": "APPROVED_CANDIDATE"},
+            "enrich": {"provisional": False, "earnings_unverified": False},
+        }) + "\n"
+    )
+    ledger_p.write_text(
+        json.dumps({
+            "signal_id": "NVDA_1", "symbol": "NVDA", "profile_name": "US Production",
+            "timestamp": "2026-12-10T15:31:00Z", "config_hash": "abc123456789",
+            "status": "APPROVED", "bucket": "MAIN",
+        }) + "\n"
+        + json.dumps({
+            "signal_id": "SLV_1", "symbol": "SLV", "profile_name": "US Production",
+            "timestamp": "2026-12-10T15:31:00Z", "config_hash": "abc123456789",
+            "status": "REJECTED", "bucket": "LATE_CHASE_SHADOW",
+        }) + "\n"
+    )
+
+    summary = generate_eod_summary(market="US", date_str="2026-12-10", base_dir=str(tmp_path), ledger_path=str(ledger_p))
+    hc = summary["health_check"]
+    assert hc["avg_duration_s"] == 14.5
+    assert hc["approved_count"] == 1
+    assert hc["shadow_count"] == 1
+    assert hc["renderer_vs_slate_consistency"] == "PASS"
+    assert hc["config_hash_match"] == "PASS"
+
+    md = format_eod_markdown(summary)
+    assert "Daily Health Check" in md
+    assert "**Renderer vs Slate Consistency:** `PASS`" in md
+    assert "**Config Hash Match:** `PASS`" in md
+
+    # Mismatched config hash -> FAIL
+    (day_dir / "events.jsonl").write_text(
+        json.dumps({"event": "daemon_start", "market": "US", "config_hash": "DIFFERENT999"}) + "\n"
+    )
+    summary_bad = generate_eod_summary(market="US", date_str="2026-12-10", base_dir=str(tmp_path), ledger_path=str(ledger_p))
+    assert summary_bad["health_check"]["config_hash_match"] == "FAIL"

@@ -308,16 +308,72 @@ def generate_eod_summary(
     symbol_latencies.sort(key=lambda x: x["latency_ms"], reverse=True)
     slowest_10 = symbol_latencies[:10]
 
+    # 13. A6 Daily Self-Check (durations, completeness, 429s, delivery, renderer-vs-slate & config-hash PASS/FAIL)
+    durations = [float(s["duration_s"]) for s in scan_summaries if s.get("duration_s") is not None]
+    avg_duration_s = round(sum(durations) / len(durations), 2) if durations else 0.0
+    max_duration_s = round(max(durations), 2) if durations else 0.0
+    comp_vals = [float(c["completeness_pct"]) for c in completeness_stats if c.get("completeness_pct") is not None]
+    avg_completeness_pct = round(sum(comp_vals) / len(comp_vals), 1) if comp_vals else 100.0
+
+    # Renderer-vs-slate consistency: every playable signal rendered in EOD must carry APPROVED/PROVISIONAL slate status
+    # AND no signal in `signals` may also appear as REJECTED for the same scan_id.
+    rejected_pairs = {(r.get("scan_id"), r.get("symbol")) for r in rejected_candidates}
+    renderer_inconsistent = any(
+        (sig.get("status") not in ("APPROVED", "PROVISIONAL"))
+        or ((sig.get("scan_id"), sig.get("symbol")) in rejected_pairs)
+        for sig in signals
+    )
+    renderer_vs_slate_status = "FAIL" if renderer_inconsistent else "PASS"
+
+    # Config-hash match: all daemon_start hashes for this market & date must match ledger hashes for this market & date
+    daemon_hashes = {
+        str(e.get("config_hash"))
+        for e in events
+        if e.get("event") == "daemon_start" and e.get("config_hash")
+    }
+    ledger_hashes = {
+        str(r.get("config_hash"))
+        for r in market_ledger
+        if r.get("config_hash")
+    }
+    if daemon_hashes and ledger_hashes:
+        config_hash_status = "PASS" if (len(daemon_hashes) == 1 and daemon_hashes == ledger_hashes) else "FAIL"
+    elif len(daemon_hashes) > 1 or len(ledger_hashes) > 1:
+        config_hash_status = "FAIL"
+    else:
+        config_hash_status = "PASS"
+
+    health_check = {
+        "avg_start_delay_seconds": avg_delay,
+        "max_start_delay_seconds": max_delay,
+        "avg_duration_s": avg_duration_s,
+        "max_duration_s": max_duration_s,
+        "avg_completeness_pct": avg_completeness_pct,
+        "rate_limit_429_count": count_429,
+        "telegram_success_rate_pct": tg_rate,
+        "funnel_totals": funnel_totals,
+        "approved_count": len(signals),
+        "rejected_count": len(rejected_candidates),
+        "shadow_count": len(late_chase_shadow_entries),
+        "daemon_config_hashes": sorted(daemon_hashes),
+        "ledger_config_hashes": sorted(ledger_hashes),
+        "renderer_vs_slate_consistency": renderer_vs_slate_status,
+        "config_hash_match": config_hash_status,
+    }
+
     return {
         "market": market.upper(),
         "date": date_str,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "health_check": health_check,
         "scans": {
             "scheduled": scheduled_scans,
             "executed": executed_scans,
             "completed": completed_scans,
             "avg_start_delay_seconds": avg_delay,
             "max_start_delay_seconds": max_delay,
+            "avg_duration_s": avg_duration_s,
+            "max_duration_s": max_duration_s,
             "completeness_per_scan": completeness_stats,
         },
         "errors": {
@@ -365,9 +421,19 @@ def format_eod_markdown(summary: Dict[str, Any]) -> str:
     tg = summary.get("telegram_delivery", {})
     dh = summary.get("daemon_health", {})
 
+    hc = summary.get("health_check", {})
+
     lines = [
         f"# 📊 End-of-Day Market Session Summary: {m} ({d})",
         f"*Generated: {summary.get('generated_at')}*",
+        "",
+        "## Daily Health Check",
+        f"- **Scan Delays:** Avg `{hc.get('avg_start_delay_seconds', sc.get('avg_start_delay_seconds'))}s` | Max `{hc.get('max_start_delay_seconds', sc.get('max_start_delay_seconds'))}s`",
+        f"- **Scan Duration:** Avg `{hc.get('avg_duration_s', 0.0)}s` | Max `{hc.get('max_duration_s', 0.0)}s`",
+        f"- **Data Completeness:** `{hc.get('avg_completeness_pct', 100.0)}%` | **429 Errors:** `{hc.get('rate_limit_429_count', err.get('rate_limit_429_count', 0))}` | **Telegram Delivery:** `{hc.get('telegram_success_rate_pct', tg.get('success_rate_pct', 100.0))}%`",
+        f"- **Outcomes Split:** Approved `{hc.get('approved_count', len(summary.get('signals', [])))}` | Rejected `{hc.get('rejected_count', len(summary.get('rejected_candidates', [])))}` | Late-Chase Shadow `{hc.get('shadow_count', 0)}`",
+        f"- **Renderer vs Slate Consistency:** `{hc.get('renderer_vs_slate_consistency', 'PASS')}`",
+        f"- **Config Hash Match:** `{hc.get('config_hash_match', 'PASS')}`",
         "",
         "## 1. Scan Execution & Completeness",
         f"- **Scans:** Scheduled: `{sc.get('scheduled')}` | Executed: `{sc.get('executed')}` | Completed: `{sc.get('completed')}`",
