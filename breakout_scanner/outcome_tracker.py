@@ -52,6 +52,27 @@ def evaluate_setup_outcome_from_df(
     resistance = price_info.get("resistance") or price_info.get("breakout_level")
     support = price_info.get("support") or price_info.get("breakout_level")
 
+    # A5(b): Exclude explicitly stale or hindsight rows from receiving post-signal outcomes
+    data_health = record.get("data_health") or {}
+    if (
+        record.get("stale") is True
+        or record.get("hindsight") is True
+        or data_health.get("stale_data") is True
+        or str(data_health.get("stale_data_flag", "")).upper() == "STALE_DATA"
+    ):
+        return {
+            "status": "EXCLUDED_STALE_HINDSIGHT",
+            "evaluated": True,
+            "stale_or_hindsight": True,
+            "reason": "STALE_OR_HINDSIGHT_RECORD",
+            "hypothetical_r": None,
+            "max_favorable_excursion_r": None,
+            "max_adverse_excursion_r": None,
+            "hit_tp1": False,
+            "hit_stop": False,
+            "hit_tp2": False,
+        }
+
     if not stated_stop or direction == 0:
         return {
             "status": "FAILED",
@@ -106,6 +127,20 @@ def evaluate_setup_outcome_from_df(
         fill_basis = "FALLBACK"
 
         if b_dt is not None:
+            # A5(b): If scan timestamp is >24h after the breakout bar, treat as hindsight/stale and exclude
+            if s_dt is not None and (s_dt - b_dt) > pd.Timedelta(hours=24):
+                return {
+                    "status": "EXCLUDED_STALE_HINDSIGHT",
+                    "evaluated": True,
+                    "stale_or_hindsight": True,
+                    "reason": "HINDSIGHT_SIGNAL_LAG_EXCEEDS_24H",
+                    "hypothetical_r": None,
+                    "max_favorable_excursion_r": None,
+                    "max_adverse_excursion_r": None,
+                    "hit_tp1": False,
+                    "hit_stop": False,
+                    "hit_tp2": False,
+                }
             breakout_bar_end = b_dt + bar_length
             tolerance = pd.Timedelta(minutes=FRESH_SCAN_TOLERANCE_MINUTES)
             is_fresh = True
@@ -526,6 +561,46 @@ def update_ledger_outcomes(
         if existing_outcome and existing_outcome.get("evaluated") is True:
             continue
 
+        # A5(b): Mark stale/hindsight records BEFORE age-expiration so they are explicitly excluded
+        dh = rec.get("data_health") or {}
+        is_explicit_stale = (
+            rec.get("stale") is True
+            or rec.get("hindsight") is True
+            or dh.get("stale_data") is True
+            or str(dh.get("stale_data_flag", "")).upper() == "STALE_DATA"
+        )
+        is_hindsight_lag = False
+        if rec.get("timestamp") and rec.get("breakout_time"):
+            try:
+                _s = pd.to_datetime(rec["timestamp"])
+                _b = pd.to_datetime(rec["breakout_time"])
+                if _s.tzinfo is not None:
+                    _s = _s.tz_convert("UTC")
+                if _b.tzinfo is not None:
+                    _b = _b.tz_convert("UTC")
+                if (_s.tz_localize(None) - _b.tz_localize(None)) > pd.Timedelta(hours=24):
+                    is_hindsight_lag = True
+            except Exception:
+                pass
+        if is_explicit_stale or is_hindsight_lag:
+            evaluated_outcomes[sig_id] = {
+                "signal_id": sig_id,
+                "symbol": rec.get("symbol"),
+                "eval_timestamp": now_utc.isoformat(),
+                "status": "EXCLUDED_STALE_HINDSIGHT",
+                "evaluated": True,
+                "stale_or_hindsight": True,
+                "reason": "STALE_OR_HINDSIGHT_RECORD" if is_explicit_stale else "HINDSIGHT_SIGNAL_LAG_EXCEEDS_24H",
+                "hypothetical_r": None,
+                "max_favorable_excursion_r": None,
+                "max_adverse_excursion_r": None,
+                "hit_tp1": False,
+                "hit_stop": False,
+                "hit_tp2": False,
+            }
+            newly_evaluated_count += 1
+            continue
+
         # Check age: expire if older than max_record_age_days without terminal exit
         ts_str = rec.get("timestamp")
         is_expired = False
@@ -598,9 +673,13 @@ def update_ledger_outcomes(
     late_chase_shadow_pullback_r = []
 
     legacy_excluded_count = 0
+    stale_hindsight_excluded_count = 0
     for rec in ledger_records:
         sig_id = rec.get("signal_id")
         out = evaluated_outcomes.get(sig_id)
+        if out and (out.get("stale_or_hindsight") is True or out.get("status") == "EXCLUDED_STALE_HINDSIGHT"):
+            stale_hindsight_excluded_count += 1
+            continue
         if out and out.get("hypothetical_r") is not None and out.get("status") in ("EVALUATED", "SUCCESS"):
             if rec.get("legacy") is True or out.get("legacy") is True:
                 legacy_excluded_count += 1
@@ -639,6 +718,7 @@ def update_ledger_outcomes(
             "rejected_count": len(rejected_r),
             "late_chase_shadow_count": len(late_chase_shadow_r),
             "legacy_excluded_count": legacy_excluded_count,
+            "stale_hindsight_excluded_count": stale_hindsight_excluded_count,
         },
     }
 

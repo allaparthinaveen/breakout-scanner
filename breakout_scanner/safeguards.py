@@ -144,15 +144,17 @@ class ProductionSafeguards:
         Prevents entering trades during flash crashes, low liquidity, or widened spreads.
         """
         spread_pct = ((ask - bid) / ask) * 100 if ask > 0 else 999.0
-        max_spread_pct = self.cfg.get('risk', {}).get('max_spread_pct', 0.5)
+        safeguards_cfg = self.cfg.get('safeguards', {}) or {}
+        risk_cfg = self.cfg.get('risk', {}) or {}
+        max_spread_pct = safeguards_cfg.get('max_spread_pct', risk_cfg.get('max_spread_pct', 0.5))
         
         if spread_pct > max_spread_pct:
             logger.warning(f"⚠️ Spread too wide for {symbol}: {spread_pct:.2f}% (Max: {max_spread_pct}%)")
             return False
             
-        min_volume = self.cfg.get('risk', {}).get('min_liquidity_volume', 10000)
-        if volume < min_volume:
-            logger.warning(f"⚠️ Volume too low for {symbol}: {volume} (Min: {min_volume})")
+        min_volume = safeguards_cfg.get('min_liquidity_volume', risk_cfg.get('min_liquidity_volume', 10000))
+        if volume is None or volume < min_volume:
+            logger.warning(f"⚠️ Volume missing or too low for {symbol}: {volume} (Min: {min_volume})")
             return False
             
         return True
@@ -196,8 +198,11 @@ class ProductionSafeguards:
                 return False
 
         if bid is not None and ask is not None:
-            vol = volume if volume is not None else 10000.0
-            if not self.check_liquidity_spread(setup.symbol, bid, ask, vol):
+            if volume is None:
+                self.last_rejection_reason = "MISSING_VOLUME: Liquidity volume unavailable"
+                logger.warning(f"⚠️ Missing liquidity volume for {setup.symbol}; rejecting without synthetic fallback.")
+                return False
+            if not self.check_liquidity_spread(setup.symbol, bid, ask, volume):
                 self.last_rejection_reason = "SPREAD_OR_LIQUIDITY: Wide spread or insufficient volume"
                 return False
 

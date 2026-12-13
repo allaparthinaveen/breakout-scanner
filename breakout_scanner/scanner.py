@@ -641,13 +641,22 @@ class MultiSymbolScanner:
             slate_d = tr.get("gates/slate", {})
 
             if tr.get("fetch", {}).get("status") == "OK":
-                if gates.get("trend_sma50"):
+                # Monotonic nested funnel: with_data >= trend_ok >= base_ok >= contraction >= breakout >= passed_quality >= passed_friction >= approved
+                is_trend_ok = bool(gates.get("trend_sma50")) or st_after in ("BUY", "SELL")
+                is_base_ok = is_trend_ok and (bool(gates.get("base_range")) or st_after in ("CONTRACTION", "BUY", "SELL"))
+                is_contraction_stage = is_base_ok and (st_after in ("CONTRACTION", "BUY", "SELL"))
+                is_breakout_stage = is_contraction_stage and (st_after in ("BUY", "SELL"))
+
+                if is_trend_ok:
                     cnt_trend_ok += 1
-                if gates.get("base_range"):
+                if is_base_ok:
                     cnt_base_ok += 1
-                if st_after in ("CONTRACTION", "BUY", "SELL"):
+                if is_contraction_stage:
                     cnt_contraction += 1
-                if st_after in ("BUY", "SELL"):
+
+                is_quality_ok = False
+                is_friction_ok = False
+                if is_breakout_stage:
                     cnt_breakout += 1
                     is_fresh_val = enrich.get("is_fresh", True)
                     if is_fresh_val:
@@ -659,9 +668,11 @@ class MultiSymbolScanner:
                     if c_score is not None and c_score >= min_auto_score:
                         cnt_scored_gte_min += 1
                         cnt_quality += 1
+                        is_quality_ok = True
 
-                    if slate_d.get("friction_pass"):
+                    if is_quality_ok and slate_d.get("friction_pass"):
                         cnt_friction += 1
+                        is_friction_ok = True
 
                 if enrich.get("provisional"):
                     provisional_cnt += 1
@@ -673,7 +684,16 @@ class MultiSymbolScanner:
                     aux_reg_fails += 1
 
                 st_slate = slate_d.get("status")
-                if st_slate in ("APPROVED", "PROVISIONAL"):
+                if st_slate in ("APPROVED", "PROVISIONAL") and is_friction_ok:
+                    cnt_approved += 1
+                elif st_slate in ("APPROVED", "PROVISIONAL") and is_breakout_stage:
+                    # Fallback if slate approved without explicit friction_pass trace tag
+                    if not is_quality_ok:
+                        cnt_quality += 1
+                        is_quality_ok = True
+                    if not is_friction_ok:
+                        cnt_friction += 1
+                        is_friction_ok = True
                     cnt_approved += 1
                 elif st_slate == "WATCHLIST":
                     cnt_watchlist += 1

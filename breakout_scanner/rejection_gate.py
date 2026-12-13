@@ -56,6 +56,10 @@ class TradeRejectionGate:
         if not self.enabled:
             return rejections
 
+        # A5(e): Passive CONTRACTION/IDLE rows are not executable breakouts; never emit MISSING_STRUCTURAL_STOP noise
+        if setup.state not in (State.BUY, State.SELL):
+            return rejections
+
         # 1. Missing Structural Stop / Zero collapse
         if setup.entry is None or setup.stop is None or setup.entry <= 0 or setup.stop <= 0:
             rejections.append(RejectionDecision(

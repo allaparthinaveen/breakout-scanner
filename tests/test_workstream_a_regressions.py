@@ -283,3 +283,139 @@ def test_a3_scheduler_safeguard_demotion_reconciles_ledger_status(tmp_path, monk
     # NVDA was demoted by safeguards -> ledger must reconcile status to REJECTED!
     assert by_sym["NVDA"]["status"] == "REJECTED"
     assert by_sym["NVDA"]["code"] == "SAFEGUARD_REJECTED"
+
+
+def test_a5a_safeguards_rejects_missing_volume_no_synthetic_10000():
+    """A5(a): Missing volume MUST reject explicitly, never invent 10000.0."""
+    from breakout_scanner.safeguards import ProductionSafeguards
+
+    sg = ProductionSafeguards({"safeguards": {"enforce_stale_data": False, "max_spread_pct": 0.5, "min_liquidity_volume": 10000}})
+    s = _make_buy_setup("NVDA")
+    ok = sg.pre_trade_validation(s, current_capital=100000.0, bid=100.15, ask=100.20, volume=None)
+    assert ok is False
+    assert sg.last_rejection_reason and "VOLUME" in sg.last_rejection_reason.upper()
+
+
+def test_a5b_outcome_tracker_excludes_stale_and_hindsight_rows(tmp_path):
+    """A5(b): Stale or hindsight ledger rows must NOT receive outcomes and must be excluded from stats."""
+    import json
+    import pandas as pd
+    from breakout_scanner.outcome_tracker import evaluate_setup_outcome_from_df, update_ledger_outcomes
+
+    dates = pd.date_range("2026-11-16 09:30:00", periods=10, freq="1h")
+    df = pd.DataFrame({
+        "Open": [100 + i for i in range(10)],
+        "High": [101 + i for i in range(10)],
+        "Low": [99 + i for i in range(10)],
+        "Close": [100.5 + i for i in range(10)],
+        "Volume": [100000] * 10,
+    }, index=dates)
+
+    # Case 1: Explicitly stale row
+    stale_rec = {
+        "signal_id": "STALE_1",
+        "symbol": "AAPL",
+        "direction": "BUY",
+        "status": "APPROVED",
+        "timestamp": "2026-11-16 10:31:00",
+        "breakout_time": "2026-11-16 09:30:00",
+        "data_health": {"stale_data": True},
+        "price": {"entry": 100.5, "stop": 98.0, "tp1": 103.0, "tp2": 106.0},
+    }
+    out_stale = evaluate_setup_outcome_from_df(stale_rec, df)
+    assert out_stale["status"] == "EXCLUDED_STALE_HINDSIGHT"
+    assert out_stale["stale_or_hindsight"] is True
+    assert out_stale["hypothetical_r"] is None
+
+    # Case 2: Hindsight row (logged >24h after breakout bar)
+    hindsight_rec = {
+        "signal_id": "HIND_1",
+        "symbol": "AAPL",
+        "direction": "BUY",
+        "status": "APPROVED",
+        "timestamp": "2026-11-18 15:00:00",
+        "breakout_time": "2026-11-16 09:30:00",
+        "price": {"entry": 100.5, "stop": 98.0, "tp1": 103.0, "tp2": 106.0},
+    }
+    out_hind = evaluate_setup_outcome_from_df(hindsight_rec, df)
+    assert out_hind["status"] == "EXCLUDED_STALE_HINDSIGHT"
+    assert out_hind["stale_or_hindsight"] is True
+    assert out_hind["hypothetical_r"] is None
+
+    # Verify excluded from aggregate approved_count in update_ledger_outcomes
+    ledger_p = tmp_path / "ledger.jsonl"
+    outcomes_p = tmp_path / "outcomes.jsonl"
+    ledger_p.write_text(json.dumps(stale_rec) + "\n" + json.dumps(hindsight_rec) + "\n")
+    mock_prov = MagicMock()
+    mock_prov.candles.return_value = df
+    res = update_ledger_outcomes(str(ledger_p), str(outcomes_p), provider=mock_prov)
+    assert res["metrics"]["approved_count"] == 0
+    assert res["metrics"]["stale_hindsight_excluded_count"] == 2
+
+
+def test_a5d_funnel_counts_strictly_monotonic(tmp_path):
+    """A5(d): Scanner funnel counts must be strictly non-increasing across stages."""
+    from datetime import datetime, timezone
+    from breakout_scanner.scanner import MultiSymbolScanner
+
+    scanner = MultiSymbolScanner(MagicMock(), cfg={"confirmation_policy": {"min_auto_entry_score": 80}})
+    scanner.last_scan_stats = {
+        "total": 3,
+        "with_data": 3,
+        "failed_symbols": [],
+        "actual_start_dt": datetime.now(timezone.utc),
+        "duration_s": 1.0,
+        "observed_bar_starts": [],
+    }
+    # Craft tricky traces: sym1 has base_range=True but trend_sma50=False; sym2 has BUY with friction_pass=True but score<80
+    scanner.last_symbol_traces = [
+        {
+            "symbol": "S1",
+            "fetch": {"status": "OK"},
+            "engine": {"all_gates": {"trend_sma50": False, "base_range": True}, "state_after": "CONTRACTION"},
+            "enrich": {"is_fresh": False},
+            "score": {"composite_score": 40},
+            "gates/slate": {"status": "WATCHLIST", "friction_pass": True},
+        },
+        {
+            "symbol": "S2",
+            "fetch": {"status": "OK"},
+            "engine": {"all_gates": {"trend_sma50": True, "base_range": True}, "state_after": "BUY"},
+            "enrich": {"is_fresh": True},
+            "score": {"composite_score": 65},  # < 80!
+            "gates/slate": {"status": "SUPPRESSED", "code": "AWAITING_CONFIRMATION", "friction_pass": True},
+        },
+        {
+            "symbol": "S3",
+            "fetch": {"status": "OK"},
+            "engine": {"all_gates": {"trend_sma50": True, "base_range": True}, "state_after": "BUY"},
+            "enrich": {"is_fresh": True},
+            "score": {"composite_score": 90},
+            "gates/slate": {"status": "APPROVED", "friction_pass": True},
+        },
+    ]
+    scanner.flush_symbol_traces(scan_id="test_mono", market="US", telegram_sent=False)
+    fn = scanner.last_scan_summary["funnel_counts"]
+    stages = [
+        fn["with_data"],
+        fn["trend_ok"],
+        fn["base_ok"],
+        fn["contraction"],
+        fn["breakout"],
+        fn["passed_quality"],
+        fn["passed_friction"],
+        fn["approved"],
+    ]
+    for a, b in zip(stages, stages[1:]):
+        assert a >= b, f"Funnel not monotonic: {fn}"
+
+
+def test_a5e_contraction_setup_never_gets_missing_structural_stop():
+    """A5(e): Direct rejection_gate evaluation on CONTRACTION row must NOT emit MISSING_STRUCTURAL_STOP."""
+    from breakout_scanner.rejection_gate import TradeRejectionGate
+
+    gate = TradeRejectionGate({"rejection_gate": {"enabled": True}})
+    s_cont = Setup(symbol="COIL", state=State.CONTRACTION, entry=None, stop=None)
+    dec = gate.evaluate_setup(s_cont)
+    assert dec.approved is True
+    assert dec.rejection_code is None
