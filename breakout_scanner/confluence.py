@@ -7,6 +7,7 @@ Pure quantitative context functions evaluating:
 3. Earnings Proximity Calendar Analysis
 """
 
+import time
 import datetime
 from typing import Tuple, Optional, Dict, Any
 import numpy as np
@@ -51,10 +52,13 @@ def is_finite(val) -> bool:
 def compute_4h_confluence(
     df: pd.DataFrame,
     direction: int = 1,
-    sma_len: int = 20
+    sma_len: int = 20,
+    market: Optional[str] = None,
+    drop_incomplete: bool = True
 ) -> Tuple[int, bool]:
     """
-    Synthesizes 4H candles from intraday (1H) bars and evaluates 4H trend structure.
+    Synthesizes 4H candles from intraday (1H) bars with session alignment (P1-2)
+    and evaluates 4H trend structure using completed bars to eliminate repainting.
     Returns (trend_4h, is_confirmed).
     - trend_4h: +1 (bullish), -1 (bearish), 0 (neutral)
     - is_confirmed: True if 4H trend directly aligns with trade direction.
@@ -63,15 +67,36 @@ def compute_4h_confluence(
         return 0, False
 
     try:
-        # If DatetimeIndex is present, use clean temporal resampling
+        # Determine session offset for alignment
+        mkt = str(market).upper() if market else ""
+        offset = None
+        if mkt in ("US", "HKEX", "HK"):
+            offset = "30min"  # Anchors 4H bins to 09:30 session open
+        elif mkt == "NSE":
+            offset = "15min"  # Anchors 4H bins to 09:15 session open
+
+        # If DatetimeIndex is present, use session-aware temporal resampling
         if isinstance(df.index, pd.DatetimeIndex):
-            df_4h = df.resample("4h").agg({
+            resample_kwargs: Dict[str, Any] = {"rule": "4h"}
+            if offset is not None:
+                resample_kwargs["offset"] = offset
+
+            agg_dict = {
                 "Open": "first",
                 "High": "max",
                 "Low": "min",
                 "Close": "last",
                 "Volume": "sum"
-            }).dropna()
+            }
+            df_4h = df.resample(**resample_kwargs).agg(agg_dict).dropna()
+
+            # P1-2: Completed Candle Filter
+            # If the newest 4H candle has fewer than 2 bars and we have enough history,
+            # drop the incomplete open bar to avoid premature lookahead/repainting
+            if drop_incomplete and len(df_4h) > (sma_len + 1):
+                counts = df["Close"].resample(**resample_kwargs).count().dropna()
+                if len(counts) > 0 and counts.iloc[-1] < 2:
+                    df_4h = df_4h.iloc[:-1]
         else:
             # Fallback: non-overlapping 4-bar rolling chunks
             chunks = len(df) // 4
@@ -172,24 +197,103 @@ def compute_market_regime(
         return "NORMAL", True
 
 
+_EARNINGS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def clear_earnings_cache():
+    """Resets the in-memory earnings cache."""
+    _EARNINGS_CACHE.clear()
+
+
 def check_earnings_proximity(
     symbol: str,
-    calendar_data: Optional[Any] = None
-) -> Tuple[Optional[int], bool]:
+    calendar_data: Optional[Any] = None,
+    return_status: bool = False,
+) -> Any:
     """
     Parses earnings calendar data for a symbol.
-    Returns (days_until_earnings, is_earnings_imminent).
+    Returns (days_until_earnings, is_earnings_imminent) or (days_until_earnings, is_earnings_imminent, data_status).
     is_earnings_imminent is True if earnings occur within 0 to 3 trading days.
+    data_status: "OK", "FAILED", "UNKNOWN".
+    
+    Includes TTL (12h for OK, 15m for FAILED/UNKNOWN) and dynamic day recalculation
+    so cached earnings dates adjust naturally as calendar days advance.
     """
     if not symbol or is_non_equity_symbol(symbol):
-        return None, False
+        res = (None, False, "OK")
+        return res if return_status else (res[0], res[1])
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    today = now_utc.date()
+
+    if calendar_data is None and symbol in _EARNINGS_CACHE:
+        entry = _EARNINGS_CACHE[symbol]
+        cached_status = entry.get("status", "UNKNOWN")
+        cached_at = entry.get("cached_at")
+        
+        # TTL: 12 hours for OK, 15 minutes for FAILED/UNKNOWN
+        ttl_seconds = 12 * 3600 if cached_status == "OK" else 15 * 60
+        is_fresh = False
+        if cached_at is not None:
+            age_sec = (now_utc - cached_at).total_seconds()
+            if age_sec < ttl_seconds:
+                is_fresh = True
+                
+        if is_fresh:
+            earning_date = entry.get("earning_date")
+            if earning_date is not None and cached_status == "OK":
+                days_until = (earning_date - today).days
+                is_imminent = (0 <= days_until <= 3)
+                res = (days_until, is_imminent, cached_status)
+            else:
+                res = (None, False, cached_status)
+            return res if return_status else (res[0], res[1])
 
     try:
         cal = calendar_data
         if cal is None:
             import yfinance as yf
-            ticker = yf.Ticker(symbol)
-            cal = getattr(ticker, "calendar", None)
+            t0 = time.time()
+            try:
+                ticker = yf.Ticker(symbol)
+                cal = getattr(ticker, "calendar", None)
+                try:
+                    from breakout_scanner.run_logger import log_yf_call
+                    log_yf_call(
+                        symbol=symbol,
+                        interval="calendar",
+                        period="",
+                        attempt=1,
+                        latency_ms=(time.time() - t0) * 1000.0,
+                        outcome="OK" if cal is not None else "EMPTY",
+                        rows_returned=len(cal) if hasattr(cal, "__len__") else (1 if cal else 0),
+                    )
+                except Exception:
+                    pass
+            except Exception as e:
+                try:
+                    from breakout_scanner.run_logger import log_yf_call
+                    log_yf_call(
+                        symbol=symbol,
+                        interval="calendar",
+                        period="",
+                        attempt=1,
+                        latency_ms=(time.time() - t0) * 1000.0,
+                        outcome="ERROR",
+                        error_class=type(e).__name__,
+                        error_message=str(e),
+                    )
+                except Exception:
+                    pass
+
+        if cal is None:
+            _EARNINGS_CACHE[symbol] = {
+                "earning_date": None,
+                "status": "UNKNOWN",
+                "cached_at": now_utc,
+            }
+            res = (None, False, "UNKNOWN")
+            return res if return_status else (res[0], res[1])
 
         dates = None
         if isinstance(cal, dict):
@@ -214,15 +318,32 @@ def check_earnings_proximity(
                 earning_date = datetime.datetime.strptime(earning_date[:10], "%Y-%m-%d").date()
 
             if isinstance(earning_date, datetime.date):
-                today = datetime.date.today()
                 days_until = (earning_date - today).days
                 is_imminent = (0 <= days_until <= 3)
-                return days_until, is_imminent
+                _EARNINGS_CACHE[symbol] = {
+                    "earning_date": earning_date,
+                    "status": "OK",
+                    "cached_at": now_utc,
+                }
+                res = (days_until, is_imminent, "OK")
+                return res if return_status else (res[0], res[1])
+
+        _EARNINGS_CACHE[symbol] = {
+            "earning_date": None,
+            "status": "UNKNOWN",
+            "cached_at": now_utc,
+        }
+        res = (None, False, "UNKNOWN")
+        return res if return_status else (res[0], res[1])
 
     except Exception:
-        pass
-
-    return None, False
+        _EARNINGS_CACHE[symbol] = {
+            "earning_date": None,
+            "status": "FAILED",
+            "cached_at": now_utc,
+        }
+        res = (None, False, "FAILED")
+        return res if return_status else (res[0], res[1])
 
 
 def enrich_confluence_and_context(
@@ -242,8 +363,9 @@ def enrich_confluence_and_context(
 
     target_dir = setup.direction if setup.direction in (1, -1) else (1 if setup.trend >= 0 else -1)
 
-    # 1. 4H Structure Alignment
-    trend_4h, confirmed_4h = compute_4h_confluence(df, direction=target_dir)
+    # 1. 4H Structure Alignment (Session-aligned, P1-2)
+    market = cfg.get("market") if cfg else None
+    trend_4h, confirmed_4h = compute_4h_confluence(df, direction=target_dir, market=market)
     setup.htf_4h_trend = trend_4h
     setup.htf_4h_confirmed = confirmed_4h
 
@@ -254,9 +376,21 @@ def enrich_confluence_and_context(
 
     # 3. Earnings Proximity (Equities only - skip non-equity macro instruments)
     if setup.symbol and not is_non_equity_symbol(setup.symbol):
-        days_until, imminent = check_earnings_proximity(setup.symbol)
+        days_until, imminent, earn_stat = check_earnings_proximity(setup.symbol, return_status=True)
         setup.days_to_earnings = days_until
+        setup.earnings_data_status = earn_stat
+        if earn_stat in ("FAILED", "UNKNOWN"):
+            setup.earnings_unverified = True
+            earn_cfg = cfg.get("earnings", {}) if cfg else {}
+            unverified_policy = str(earn_cfg.get("unverified_policy", "warn")).lower()
+            if unverified_policy == "block":
+                setup.earnings_warning = True
+        else:
+            setup.earnings_unverified = False
+
         if imminent:
             setup.earnings_warning = True
+    else:
+        setup.earnings_unverified = False
 
     return setup

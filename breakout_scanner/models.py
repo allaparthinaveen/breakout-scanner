@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Any
+from typing import Optional, Any, Dict, List
 
 class State(str, Enum):
     IDLE = 'IDLE'
@@ -69,6 +69,15 @@ class Setup:
     composite_grade: str = ""
     evidence_status: list[str] = field(default_factory=list)
 
+    # Data Health & Provenance Tracking (Milestone 1)
+    htf_data_status: str = "PENDING"       # "OK", "FAILED", "STALE", "PENDING"
+    sector_data_status: str = "PENDING"    # "OK", "FAILED", "STALE", "PENDING"
+    regime_data_status: str = "PENDING"    # "OK", "FAILED", "STALE", "PENDING"
+    earnings_data_status: str = "UNKNOWN"  # "OK", "FAILED", "UNKNOWN"
+    earnings_unverified: bool = False
+    provisional_data_incomplete: bool = False
+    is_above_daily_sma50: Optional[bool] = None
+
     # Phase 1: Robust Intraday Rules & Policy Tags
     friction_r: Optional[float] = None
     underlying_validated: bool = False
@@ -98,6 +107,8 @@ class Setup:
 
     # Phase 4: Risk & Portfolio Guard
     position_allocation: Optional[Any] = None
+    engine_trace: Optional[Dict[str, Any]] = None
+    engine_trace_components: Optional[Dict[str, Any]] = None
 
     @property
     def breakout_score(self) -> int:
@@ -105,6 +116,8 @@ class Setup:
 
     @property
     def is_tp1_reached(self) -> bool:
+        if getattr(self, "tp1_hit", False):
+            return True
         curr = self.current_price if self.current_price is not None else self.entry
         if curr is None or self.tp1 is None or self.entry is None:
             return False
@@ -168,10 +181,29 @@ class Setup:
         if self.state == State.CONTRACTION:
             return "WATCH"
         if self.state in (State.BUY, State.SELL):
-            if self.is_fresh_entry:
+            if getattr(self, "requires_confirmation", False):
+                return "AWAITING_CONFIRMATION"
+            elif self.is_fresh_entry:
                 return "CONFIRMED"
             elif self.is_tp1_reached:
                 return "TP1_REACHED"
             else:
                 return "LATE_CHASE"
         return "IDLE"
+
+
+@dataclass
+class TradeExitEvent:
+    """Explicit institutional trade management and exit notification event (P1-3)."""
+    symbol: str
+    event_type: str  # 'STOP_LOSS', 'TP1_SCALE', 'TP2_EXIT', 'TIME_EXIT', 'FAILED_BREAKOUT'
+    direction: int
+    entry_price: float
+    exit_price: float
+    pnl_pct: float
+    realized_pnl: float
+    shares: int
+    bars_held: int = 0
+    timestamp: str = ""
+    reason: str = ""
+

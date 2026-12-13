@@ -101,6 +101,7 @@ def compute_indicators(raw: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             hourly_benchmark.loc[mask] = h_vols.rolling(lookback, min_periods=3).median()
         benchmark_vol = hourly_benchmark.combine_first(df['AvgVolume'])
 
+    df['BreakoutVolBenchmark'] = benchmark_vol
     df['VolExpansion'] = df['Volume'] >= (benchmark_vol * c_vol['breakout_multiplier'])
     df['BreakoutVolOK'] = df['VolExpansion'] if c_vol.get('use_breakout_volume', True) else True
     
@@ -133,6 +134,229 @@ def compute_indicators(raw: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     return df
 
+def compute_engine_trace(df: pd.DataFrame, setup: Setup, cfg: dict, initial_state: State) -> dict:
+    """
+    Computes per-symbol decision trace for the 'why no signal' funnel (§B).
+    Returns {state_before, state_after, first_failed_gate, gate_details, all_gates}.
+    """
+    try:
+        c_trend = cfg.get('trend', {}) if cfg else {}
+        c_base = cfg.get('base', {}) if cfg else {}
+        c_vol = cfg.get('volume', {}) if cfg else {}
+        c_break = cfg.get('breakout', {}) if cfg else {}
+        c_risk = cfg.get('risk', {}) if cfg else {}
+        c_qual = cfg.get('signal_quality', {}) if cfg else {}
+
+        state_before = initial_state.name if hasattr(initial_state, "name") else str(initial_state)
+        state_after = setup.state.name if hasattr(setup.state, "name") else str(setup.state)
+
+        if setup.state in (State.BUY, State.SELL):
+            return {
+                "state_before": state_before,
+                "state_after": state_after,
+                "first_failed_gate": "none",
+                "gate_details": None,
+                "all_failed_gates": [],
+                "all_gates": {
+                    "trend_sma50": True,
+                    "base_range": True,
+                    "tightening/decay": True,
+                    "volume_contraction": True,
+                    "breakout_volume": True,
+                    "clv": True,
+                    "base_trap": True,
+                    "min_stop": True,
+                    "max_stop": True,
+                    "rr": True,
+                },
+                "dist_to_pivot_pct": None,
+            }
+
+        if df is None or df.empty:
+            return {
+                "state_before": state_before,
+                "state_after": state_after,
+                "first_failed_gate": "empty_frame",
+                "gate_details": None,
+                "all_failed_gates": ["empty_frame"],
+                "all_gates": {},
+                "dist_to_pivot_pct": None,
+            }
+
+        all_gates = {}
+        first_failed = None
+        gate_details = None
+
+        # 1. trend_sma50
+        trend_ok = bool(df['LongTrendOK'].iloc[-1]) if 'LongTrendOK' in df else True
+        close_val = float(df['Close'].iloc[-1]) if 'Close' in df else 0.0
+        sma_val = float(df['SMA'].iloc[-1]) if 'SMA' in df and is_finite_num(df['SMA'].iloc[-1]) else close_val
+        trend_ratio = round(close_val / sma_val, 3) if sma_val > 0 else 1.0
+        all_gates["trend_sma50"] = trend_ok
+
+        # 2. base_range
+        base_rng = float(df['BaseRangePct'].iloc[-1]) if 'BaseRangePct' in df and is_finite_num(df['BaseRangePct'].iloc[-1]) else 0.0
+        max_base = float(c_base.get('max_base_range_pct', 15.0))
+        base_ok = base_rng <= max_base
+        all_gates["base_range"] = base_ok
+
+        # 3. tightening/decay
+        tight_thresh = float(c_base.get('tightening_threshold', 0.70))
+        decay_val = float(setup.decay_ratio) if getattr(setup, "decay_ratio", None) is not None else 0.5
+        if c_base.get('require_tightening', False):
+            tight_ok = (decay_val <= tight_thresh) if getattr(setup, "decay_ratio", None) is not None else bool(df['TighteningOK'].iloc[-1])
+        else:
+            tight_ok = True
+        all_gates["tightening/decay"] = tight_ok
+
+        # 4. volume_contraction
+        vol_thresh = float(c_vol.get('contraction_ratio', c_vol.get('vdu_threshold', 0.75)))
+        vdu_val = float(setup.vdu_ratio) if getattr(setup, "vdu_ratio", None) is not None else 0.6
+        if c_vol.get('use_volume_contraction', False):
+            vol_cont_ok = (vdu_val <= vol_thresh) if getattr(setup, "vdu_ratio", None) is not None else bool(df['VolContractionOK'].iloc[-1])
+        else:
+            vol_cont_ok = True
+        all_gates["volume_contraction"] = vol_cont_ok
+
+        # 5. breakout_volume
+        break_vol_ok = bool(df['BreakoutVolOK'].iloc[-1]) if 'BreakoutVolOK' in df else False
+        vol_curr = float(df['Volume'].iloc[-1]) if 'Volume' in df else 0.0
+        vol_bench = float(df['BreakoutVolBenchmark'].iloc[-1]) if ('BreakoutVolBenchmark' in df and is_finite_num(df['BreakoutVolBenchmark'].iloc[-1]) and df['BreakoutVolBenchmark'].iloc[-1] > 0) else (float(df['AvgVolume'].iloc[-1]) if ('AvgVolume' in df and is_finite_num(df['AvgVolume'].iloc[-1]) and df['AvgVolume'].iloc[-1] > 0) else 1.0)
+        vol_ratio = round(vol_curr / vol_bench, 2) if vol_bench > 0 else 0.0
+        vol_mult = float(c_vol.get('breakout_multiplier', 1.20))
+        all_gates["breakout_volume"] = break_vol_ok
+
+        # 6. clv
+        bar_rng = float(df['High'].iloc[-1] - df['Low'].iloc[-1]) if ('High' in df and 'Low' in df) else 0.0
+        clv_val = round((close_val - float(df['Low'].iloc[-1])) / max(bar_rng, 1e-9), 3) if bar_rng > 1e-9 else 0.5
+        min_clv = float(c_qual.get('min_clv_threshold', 0.65))
+        clv_ok = (clv_val >= min_clv) if c_qual.get('require_clv_confirmation', False) else True
+        all_gates["clv"] = clv_ok
+
+        # 7. base_trap
+        raw_failed = getattr(setup, "failed_breakouts_in_base", None)
+        failed_breakouts = int(raw_failed) if raw_failed is not None else 0
+        max_failed = c_qual.get('max_failed_breakouts_in_base', None)
+        base_trap_ok = (failed_breakouts <= max_failed) if max_failed is not None else True
+        all_gates["base_trap"] = base_trap_ok
+
+        # 8. min_stop & max_stop
+        risk_pct = float(setup.risk_pct) if getattr(setup, "risk_pct", None) is not None else 1.5
+        min_stop_thresh = float(c_risk.get('min_stop_pct', 0.5))
+        max_stop_thresh = float(c_risk.get('max_stop_pct', 5.0))
+        min_stop_ok = risk_pct >= min_stop_thresh
+        max_stop_ok = risk_pct <= max_stop_thresh
+        all_gates["min_stop"] = min_stop_ok
+        all_gates["max_stop"] = max_stop_ok
+
+        # 9. rr
+        rr_ok = True
+        all_gates["rr"] = rr_ok
+
+        dist_to_pivot_pct = None
+
+        # Determine first_failed_gate in pipeline order
+        if setup.state == State.CONTRACTION:
+            # CONTRACTION pipeline order:
+            # setup_bars -> trend -> bull_break -> BullMom -> volume -> density -> clv -> pierced
+            cons_idx = getattr(setup, "cons_index", None)
+            setup_bars = (len(df) - 1 - cons_idx) if cons_idx is not None else (int(setup.setup_bars) if getattr(setup, "setup_bars", None) is not None else int(c_base.get('min_setup_bars', 3)))
+            min_setup_bars = int(c_base.get('min_setup_bars', 3))
+            setup_bars_ok = setup_bars >= min_setup_bars
+
+            buf_pct = float(c_break.get('buffer_pct', 0.10))
+            res_val = float(setup.resistance) if (getattr(setup, "resistance", None) is not None and setup.resistance > 0) else (float(setup.breakout_level) if getattr(setup, "breakout_level", None) is not None else 0.0)
+            pivot_price = res_val * (1.0 + buf_pct / 100.0) if res_val > 0 else 0.0
+            bull_break_ok = (close_val >= pivot_price) if pivot_price > 0 else False
+            dist_to_pivot_pct = round(((pivot_price - close_val) / close_val * 100.0), 2) if (close_val > 0 and pivot_price > 0) else None
+
+            bull_mom_ok = bool(df['BullMom'].iloc[-1]) if 'BullMom' in df else True
+
+            min_density = float(c_base.get('min_box_density_pct', 75.0))
+            raw_dens = getattr(setup, "cons_density_pct", None)
+            density_val = float(raw_dens) if raw_dens is not None else 100.0
+            density_ok = bool(getattr(setup, "cons_density_confirmed", True)) if getattr(setup, "cons_density_confirmed", None) is not None else (density_val >= min_density)
+
+            pierced_ok = (failed_breakouts <= max_failed) if max_failed is not None else True
+
+            ordered_contraction_gates = [
+                ("setup_bars", setup_bars_ok, int(setup_bars), min_setup_bars),
+                ("trend", trend_ok, trend_ratio, 1.0),
+                ("bull_break", bull_break_ok, close_val, round(pivot_price, 2)),
+                ("BullMom", bull_mom_ok, bull_mom_ok, True),
+                ("volume", break_vol_ok, vol_ratio, vol_mult),
+                ("density", density_ok, density_val, min_density),
+                ("clv", clv_ok, clv_val, min_clv),
+                ("pierced", pierced_ok, failed_breakouts, max_failed if max_failed is not None else 0),
+            ]
+
+            all_failed_gates = [g_name for g_name, g_pass, _, _ in ordered_contraction_gates if not g_pass]
+            if all_failed_gates:
+                first_failed = all_failed_gates[0]
+                for g_name, g_pass, g_val, g_thresh in ordered_contraction_gates:
+                    if g_name == first_failed:
+                        gate_details = {"gate": g_name, "value": g_val, "threshold": g_thresh}
+                        break
+            else:
+                first_failed = "none"
+                gate_details = None
+
+            all_gates = {
+                "setup_bars": setup_bars_ok,
+                "trend": trend_ok,
+                "trend_sma50": trend_ok,
+                "bull_break": bull_break_ok,
+                "BullMom": bull_mom_ok,
+                "volume": break_vol_ok,
+                "breakout_volume": break_vol_ok,
+                "density": density_ok,
+                "base_range": True,
+                "clv": clv_ok,
+                "pierced": pierced_ok,
+            }
+        else:
+            ordered_gates = [
+                ("trend_sma50", trend_ok, trend_ratio, 1.0),
+                ("base_range", base_ok, base_rng, max_base),
+                ("tightening/decay", tight_ok, decay_val, tight_thresh),
+                ("volume_contraction", vol_cont_ok, vdu_val, vol_thresh),
+                ("breakout_volume", break_vol_ok, vol_ratio, vol_mult),
+                ("clv", clv_ok, clv_val, min_clv),
+                ("base_trap", base_trap_ok, failed_breakouts, max_failed if max_failed is not None else 2),
+                ("min_stop", min_stop_ok, risk_pct, min_stop_thresh),
+                ("max_stop", max_stop_ok, risk_pct, max_stop_thresh),
+            ]
+            all_failed_gates = [g_name for g_name, g_pass, _, _ in ordered_gates if not g_pass]
+            for g_name, g_pass, g_val, g_thresh in ordered_gates:
+                if not g_pass:
+                    first_failed = g_name
+                    gate_details = {"gate": g_name, "value": g_val, "threshold": g_thresh}
+                    break
+            if first_failed is None:
+                first_failed = "breakout_volume"
+                gate_details = {"gate": "breakout_volume", "value": vol_ratio, "threshold": vol_mult}
+
+        return {
+            "state_before": state_before,
+            "state_after": state_after,
+            "first_failed_gate": first_failed,
+            "gate_details": gate_details,
+            "all_failed_gates": all_failed_gates,
+            "all_gates": all_gates,
+            "dist_to_pivot_pct": dist_to_pivot_pct,
+        }
+    except Exception:
+        return {
+            "state_before": "IDLE",
+            "state_after": setup.state.name if hasattr(setup.state, "name") else str(setup.state),
+            "first_failed_gate": "none",
+            "gate_details": None,
+            "all_failed_gates": [],
+            "all_gates": {},
+            "dist_to_pivot_pct": None,
+        }
+
+
 class BreakoutEngine:
     def __init__(self, cfg, symbol): 
         self.cfg = cfg
@@ -142,11 +366,25 @@ class BreakoutEngine:
     def run(self, raw):
         self.setup = Setup(self.symbol)
         if raw is None or raw.empty or len(raw) < 10:
+            self.setup.engine_trace = {
+                "state_before": "IDLE",
+                "state_after": "IDLE",
+                "first_failed_gate": "empty_frame" if (raw is None or raw.empty) else "insufficient_bars",
+                "gate_details": None,
+                "all_gates": {},
+            }
             return self.setup
 
         # Golden Rule guard: return IDLE gracefully if required OHLCV columns are missing
         _required_cols = {"Open", "High", "Low", "Close", "Volume"}
         if not _required_cols.issubset(set(raw.columns)):
+            self.setup.engine_trace = {
+                "state_before": "IDLE",
+                "state_after": "IDLE",
+                "first_failed_gate": "missing_columns",
+                "gate_details": None,
+                "all_gates": {},
+            }
             return self.setup
 
         df = compute_indicators(raw, self.cfg)
@@ -229,16 +467,14 @@ class BreakoutEngine:
                     require_clv = c_quality.get('require_clv_confirmation', False)
                     min_clv = float(c_quality.get('min_clv_threshold', 0.65))
 
-                    clv_long_ok = True
-                    clv_short_ok = True
                     bar_rng = row['High'] - row['Low']
-                    if require_clv and is_finite_num(bar_rng) and bar_rng > 1e-9:
-                        clv_val = (row['Close'] - row['Low']) / bar_rng
+                    clv_val = (row['Close'] - row['Low']) / bar_rng if (is_finite_num(bar_rng) and bar_rng > 1e-9) else 0.5
+                    if require_clv:
                         clv_long_ok = (clv_val >= min_clv)
                         clv_short_ok = (clv_val <= (1.0 - min_clv))
-                    elif require_clv:
-                        clv_long_ok = False
-                        clv_short_ok = False
+                    else:
+                        clv_long_ok = True
+                        clv_short_ok = True
 
                     # Phase 2 Pierced Base Gate (False Breakout Memory)
                     max_pierced = c_quality.get('max_failed_breakouts_in_base', None)
@@ -255,6 +491,33 @@ class BreakoutEngine:
                         self.setup.failed_breakouts_in_base = failed_in_base
                         if failed_in_base > max_pierced:
                             pierced_ok = False
+
+                    if i == len(df) - 1:
+                        res_val = float(self.setup.resistance) if (self.setup.resistance is not None and self.setup.resistance > 0) else (float(self.setup.breakout_level) if (self.setup.breakout_level is not None and self.setup.breakout_level > 0) else 0.0)
+                        buf_val = float(c_break.get('buffer_pct', 0.10)) / 100.0
+                        piv_val = res_val * (1.0 + buf_val) if res_val > 0 else 0.0
+                        cls_val = float(row['Close']) if 'Close' in row else 0.0
+                        d_pivot = round(((piv_val - cls_val) / cls_val * 100.0), 2) if (cls_val > 0 and piv_val > 0) else None
+
+                        b_bench = float(row['BreakoutVolBenchmark']) if ('BreakoutVolBenchmark' in row and is_finite_num(row['BreakoutVolBenchmark']) and row['BreakoutVolBenchmark'] > 0) else (float(row['AvgVolume']) if ('AvgVolume' in row and is_finite_num(row['AvgVolume']) and row['AvgVolume'] > 0) else 1.0)
+                        vol_c = float(row['Volume']) if 'Volume' in row else 0.0
+                        v_ratio = round(vol_c / b_bench, 2) if b_bench > 0 else 0.0
+                        v_mult = float(c_vol.get('breakout_multiplier', 1.20))
+                        tr_sma = float(row['SMA']) if ('SMA' in row and is_finite_num(row['SMA']) and row['SMA'] > 0) else cls_val
+                        tr_ratio = round(cls_val / tr_sma, 3) if tr_sma > 0 else 1.0
+                        m_bars = int(c_base.get('min_setup_bars', 3))
+
+                        self.setup.engine_trace_components = {
+                            "setup_bars": {"pass": bool(setup_bars >= m_bars), "count": int(setup_bars), "min_bars": m_bars},
+                            "trend": {"pass": bool(row.get('LongTrendOK', True)), "value": tr_ratio, "threshold": 1.0},
+                            "bull_break": {"pass": bool(bull_break), "close": cls_val, "pivot": piv_val, "dist_to_pivot_pct": d_pivot},
+                            "BullMom": {"pass": bool(row.get('BullMom', False)), "value": bool(row.get('BullMom', False)), "threshold": True},
+                            "volume": {"pass": bool(row.get('BreakoutVolOK', False)), "ratio": v_ratio, "threshold": v_mult},
+                            "cons_density_confirmed": {"pass": bool(self.setup.cons_density_confirmed), "pct": float(cons_density), "min_density": float(min_density)},
+                            "clv_long_ok": {"pass": bool(clv_long_ok), "value": round(float(clv_val), 3) if is_finite_num(clv_val) else 0.5, "min_clv": float(min_clv)},
+                            "pierced_ok": {"pass": bool(pierced_ok), "failed_count": int(getattr(self.setup, 'failed_breakouts_in_base', 0) or 0), "max_pierced": max_pierced},
+                            "dist_to_pivot_pct": d_pivot,
+                        }
 
                     long_signal = (setup_bars >= c_base['min_setup_bars'] and bull_break and 
                                    row['BullMom'] and row['LongTrendOK'] and row['BreakoutVolOK'] and
@@ -429,22 +692,28 @@ class BreakoutEngine:
                             self.setup.retest_time = str(row.name) if hasattr(row, 'name') and row.name is not None else str(row.get('Day', i))
                 
                 # Check TP1
-                hit_tp1 = (row['High'] >= self.setup.tp1) if active_dir == 1 else (row['Low'] <= self.setup.tp1)
-                if hit_tp1 and not self.setup.tp1_hit:
-                    self.setup.tp1_hit = True
-                    if c_mgmt['use_breakeven']:
-                        if active_dir == 1:
-                            self.setup.stop = self.setup.entry * (1.0 + c_mgmt['breakeven_offset_pct']/100.0)
-                        else:
-                            self.setup.stop = self.setup.entry * (1.0 - c_mgmt['breakeven_offset_pct']/100.0)
+                hit_tp1 = False
+                if self.setup.tp1 is not None and is_finite_num(self.setup.tp1):
+                    hit_tp1 = (row['High'] >= self.setup.tp1) if active_dir == 1 else (row['Low'] <= self.setup.tp1)
+                    if hit_tp1 and not self.setup.tp1_hit:
+                        self.setup.tp1_hit = True
+                        if c_mgmt.get('use_breakeven', False) and self.setup.entry is not None:
+                            if active_dir == 1:
+                                self.setup.stop = self.setup.entry * (1.0 + c_mgmt['breakeven_offset_pct']/100.0)
+                            else:
+                                self.setup.stop = self.setup.entry * (1.0 - c_mgmt['breakeven_offset_pct']/100.0)
                             
                 # Check TP2
-                hit_tp2 = (row['High'] >= self.setup.tp2) if active_dir == 1 else (row['Low'] <= self.setup.tp2)
-                if hit_tp2 and not self.setup.tp2_hit:
-                    self.setup.tp2_hit = True
+                hit_tp2 = False
+                if self.setup.tp2 is not None and is_finite_num(self.setup.tp2):
+                    hit_tp2 = (row['High'] >= self.setup.tp2) if active_dir == 1 else (row['Low'] <= self.setup.tp2)
+                    if hit_tp2 and not self.setup.tp2_hit:
+                        self.setup.tp2_hit = True
                 
                 # Check Exits
-                hit_stop = (row['Low'] <= self.setup.stop) if active_dir == 1 else (row['High'] >= self.setup.stop)
+                hit_stop = False
+                if self.setup.stop is not None and is_finite_num(self.setup.stop):
+                    hit_stop = (row['Low'] <= self.setup.stop) if active_dir == 1 else (row['High'] >= self.setup.stop)
                 hit_time = c_mgmt.get('use_time_exit', True) and (
                     self.setup.held_days >= c_mgmt.get('max_hold_days', 999) or
                     (c_mgmt.get('max_hold_bars') is not None and bars_in_trade >= c_mgmt['max_hold_bars'])
@@ -521,5 +790,7 @@ class BreakoutEngine:
             enrich_signal_quality(self.setup, df, self.cfg)
         except Exception:
             pass
+
+        self.setup.engine_trace = compute_engine_trace(df, self.setup, self.cfg, state)
 
         return self.setup

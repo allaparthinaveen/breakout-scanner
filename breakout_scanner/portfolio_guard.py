@@ -103,6 +103,11 @@ class PositionSizer:
         target_dollar_risk = self.account_equity * (self.risk_per_trade_pct / 100.0)
         max_capital_for_trade = self.account_equity * (self.max_position_size_pct / 100.0)
 
+        # 50% position risk haircut for provisional setups lacking external confirmation
+        if setup is not None and getattr(setup, "provisional_data_incomplete", False):
+            target_dollar_risk *= 0.5
+            max_capital_for_trade *= 0.5
+
         if self.allow_fractional:
             shares_by_risk = target_dollar_risk / per_share_risk
             shares_by_capital = max_capital_for_trade / entry
@@ -138,6 +143,17 @@ class PositionSizer:
         return alloc
 
 
+GENERIC_SECTOR_BUCKETS = {
+    "NSE Market",
+    "US Market",
+    "Broad Market",
+    "Global Market",
+    "Unassigned",
+    "Unknown",
+    "",
+}
+
+
 class CorrelationStackingGuard:
     """
     Prevents correlated industry stacking by filtering simultaneous alerts in the same sector.
@@ -150,8 +166,9 @@ class CorrelationStackingGuard:
         self, setups: List[Setup]
     ) -> Tuple[List[Setup], List[Tuple[Setup, str]]]:
         """
-        Groups setups by sector, ranks by conviction (composite_score, sector RS, tightness),
+        Groups setups by sector, ranks by conviction (is_fresh_entry, composite_score, sector RS, tightness),
         and filters out lower-ranked candidates in the same sector basket.
+        Generic fallback market buckets are exempt from single-industry capping.
         """
         if not setups:
             return [], []
@@ -173,14 +190,16 @@ class CorrelationStackingGuard:
 
         # 2. Rank each sector basket
         for sec, group in sector_groups.items():
-            if len(group) <= self.max_trades_per_sector:
+            # Generic market fallbacks represent unmapped diverse stocks across different industries; do not cap as 1 sector
+            if sec in GENERIC_SECTOR_BUCKETS or len(group) <= self.max_trades_per_sector:
                 approved_setups.extend(group)
             else:
                 def ranking_key(setup: Setup):
+                    is_fresh = 1 if getattr(setup, "is_fresh_entry", False) else 0
                     score = setup.composite_score if (setup.composite_score is not None and np.isfinite(setup.composite_score)) else 0
                     rs = setup.sector_rs_pct if (setup.sector_rs_pct is not None and np.isfinite(setup.sector_rs_pct)) else -999.0
                     risk = -setup.risk_pct if (setup.risk_pct is not None and np.isfinite(setup.risk_pct)) else -999.0
-                    return (score, rs, risk)
+                    return (is_fresh, score, rs, risk)
 
                 sorted_group = sorted(group, key=ranking_key, reverse=True)
                 approved = sorted_group[:self.max_trades_per_sector]
@@ -205,6 +224,7 @@ class DailyRiskBudgetEngine:
     """
     def __init__(self, cfg: Optional[dict] = None):
         cfg = cfg or {}
+        self.cfg = cfg
         guard_cfg = cfg.get("portfolio_guard", {})
         risk_cfg = cfg.get("risk", {})
 
@@ -252,7 +272,7 @@ class DailyRiskBudgetEngine:
         # Filter candidate setups (active trades / fresh entries)
         active_candidates = [
             s for s in setups
-            if s.state in (State.BUY, State.SELL) or (s.state == State.CONTRACTION and s.bias_score >= 3)
+            if s.state in (State.BUY, State.SELL)
         ]
 
         # Step 1: Filter correlation stacking
@@ -277,11 +297,12 @@ class DailyRiskBudgetEngine:
             alloc.reason = sup_reason
             suppressed_trades.append(alloc)
 
-        # Step 2: Global priority sorting of correlation-approved candidates
+        # Step 2: Global priority sorting of correlation-approved candidates (Fresh entries prioritized first)
         def global_priority(s: Setup):
+            is_fresh = 1 if getattr(s, "is_fresh_entry", False) else 0
             score = s.composite_score if (s.composite_score is not None and np.isfinite(s.composite_score)) else 0
             bias = s.bias_score if (s.bias_score is not None and np.isfinite(s.bias_score)) else 0
-            return (score, bias)
+            return (is_fresh, score, bias)
 
         approved_setups.sort(key=global_priority, reverse=True)
 
@@ -314,6 +335,18 @@ class DailyRiskBudgetEngine:
                 suppressed_trades.append(alloc)
                 continue
 
+            # Phase 2/3 Follow-Through Confirmation Guard: Suppress unconfirmed trades (Exempt PROVISIONAL data-incomplete setups)
+            if (
+                s.state in (State.BUY, State.SELL)
+                and getattr(s, "requires_confirmation", False)
+                and not getattr(s, "provisional_data_incomplete", False)
+            ):
+                min_score = int(self.cfg.get("confirmation_policy", {}).get("min_auto_entry_score", 70))
+                alloc.status = "SUPPRESSED"
+                alloc.reason = f"AWAITING_CONFIRMATION: Score {getattr(s, 'composite_score', 0)} < {min_score} requires follow-through confirmation"
+                suppressed_trades.append(alloc)
+                continue
+
             # Phase 2 Anti-Chase Guard: Suppress trades extended past pivot tolerance
             if s.state in (State.BUY, State.SELL) and not s.is_fresh_entry:
                 alloc.status = "SUPPRESSED"
@@ -342,16 +375,17 @@ class DailyRiskBudgetEngine:
                 suppressed_trades.append(alloc)
                 continue
 
-            # Check 3: Sector capital concentration cap
+            # Check 3: Sector capital concentration cap (Exempt generic market fallbacks)
             cur_sec_cap = sector_capital_used.get(sec, 0.0)
-            if (cur_sec_cap + alloc.position_value) > (max_sector_capital + 1e-4):
-                alloc.status = "SUPPRESSED"
-                alloc.reason = (
-                    f"SECTOR_CAP_EXCEEDED: Sector '{sec}' capital would reach "
-                    f"${cur_sec_cap + alloc.position_value:.2f} (exceeds {self.max_sector_allocation_pct}% cap: ${max_sector_capital:.2f})"
-                )
-                suppressed_trades.append(alloc)
-                continue
+            if sec not in GENERIC_SECTOR_BUCKETS:
+                if (cur_sec_cap + alloc.position_value) > (max_sector_capital + 1e-4):
+                    alloc.status = "SUPPRESSED"
+                    alloc.reason = (
+                        f"SECTOR_CAP_EXCEEDED: Sector '{sec}' capital would reach "
+                        f"${cur_sec_cap + alloc.position_value:.2f} (exceeds {self.max_sector_allocation_pct}% cap: ${max_sector_capital:.2f})"
+                    )
+                    suppressed_trades.append(alloc)
+                    continue
 
             # Approved for live execution
             alloc.status = "APPROVED"
@@ -392,10 +426,13 @@ def generate_actionable_slate(
     return engine.allocate_slate(candidates, open_positions=open_positions)
 
 
-def format_trade_slate_cli(slate: TradeSlate) -> str:
+def format_trade_slate_cli(slate: Any) -> str:
     """
-    Renders terminal ASCII output for the institutional TradeSlate.
+    Renders terminal ASCII output for the institutional TradeSlate or ActionableSlate.
     """
+    if hasattr(slate, "format_cli") and callable(slate.format_cli):
+        return slate.format_cli()
+
     lines = [
         "",
         "=======================================================",
@@ -407,10 +444,11 @@ def format_trade_slate_cli(slate: TradeSlate) -> str:
         "-------------------------------------------------------",
     ]
 
-    if not slate.actionable_trades:
+    actionable = getattr(slate, "actionable_trades", None) or getattr(slate, "selected_trades", [])
+    if not actionable:
         lines.append("  (No trades approved for capital allocation)")
     else:
-        for t in slate.actionable_trades:
+        for t in actionable:
             dir_str = "BUY" if t.direction == 1 else "SELL"
             lines.append(
                 f"  • \033[92m{dir_str} {t.shares:,} shares {t.symbol:8}\033[0m @ ${t.entry_price:.2f} "
