@@ -643,6 +643,14 @@ class SessionScheduler:
 
             fresh_candidates.append(s)
 
+        # Reconcile forward-test ledger if safeguards demoted any slate-approved setup
+        if safeguards_rejected > 0:
+            try:
+                from .audit_ledger import record_forward_test_ledger
+                record_forward_test_ledger(setups, self.cfg, slate=slate)
+            except Exception as e:
+                self.logger.error(f"Failed to reconcile ledger after safeguard demotion: {e}")
+
         # Open position immediately when slate APPROVES (before/independent of Telegram delivery)
         approved_opened_symbols = []
         for t in slate.selected_trades:

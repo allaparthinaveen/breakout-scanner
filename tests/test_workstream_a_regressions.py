@@ -193,3 +193,93 @@ def test_a2_effective_config_us_snapshot_and_collect_logs_hash_parity(tmp_path):
     assert cli_snap["effective_config"]["min_auto_entry_score"] == 80
     assert cli_snap["effective_config"]["max_stale_data_seconds"] == 600
     assert cli_snap["effective_config"]["universe_size"] == len(syms)
+
+
+def test_a3_scheduler_safeguard_demotion_reconciles_ledger_status(tmp_path, monkeypatch):
+    """
+    A3: Ledger write in slate.evaluate_setups happens BEFORE scheduler.py safeguard demotion.
+    When safeguards demote a trade from selected_trades -> rejected_trades, ledger MUST sync
+    its status from APPROVED -> REJECTED while preserving LATE_CHASE_SHADOW rows intact.
+    """
+    import json
+    from pathlib import Path
+    from unittest.mock import patch
+    from breakout_scanner.scheduler import SessionScheduler
+    from breakout_scanner.slate import ActionableSlate, PositionAllocation, RejectionRecord
+    from breakout_scanner.audit_ledger import record_forward_test_ledger
+
+    us_cfg_abs = str(Path("config/profiles/us_production.yaml").resolve())
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config" / "wl.txt").write_text("NVDA\nSLV\n")
+
+    s_ok = _make_buy_setup("NVDA", score=92, grade="A+", fresh=True)
+    s_lc = _make_buy_setup("SLV", score=88, grade="A", fresh=True)
+    s_lc.current_price = 102.0
+
+    sched = SessionScheduler(
+        cfg_path=us_cfg_abs,
+        watchlist_files=[str(tmp_path / "config" / "wl.txt")],
+        dedup_file=str(tmp_path / "data" / "dedup.json"),
+        log_file=str(tmp_path / "logs" / "scanner.log"),
+        market_id="US",
+    )
+    sched.cfg = {
+        "profile_name": "US Production",
+        "risk": {"account_size": 100000.0, "max_spread_pct": 0.5, "min_liquidity_volume": 10000},
+        "safeguards": {"enforce_stale_data": False, "max_spread_pct": 0.5, "min_liquidity_volume": 10000},
+        "rejection_gate": {"enabled": True, "max_extension_pct": 1.0, "enforce_anti_chase": True},
+        "portfolio_guard": {"enabled": True, "account_equity": 100000.0},
+    }
+    sched.safeguards.cfg = sched.cfg
+
+    # Mock scanner.scan -> returns s_ok (passes slate) + s_lc (LATE_CHASE_SHADOW)
+    sched.scanner.scan = MagicMock(return_value=[s_ok, s_lc])
+    sched.scanner.flush_scan_logs = MagicMock()
+    sched.portfolio_state.update_market_data = MagicMock(return_value=[])
+    sched.portfolio_state.get_open_positions = MagicMock(return_value=[])
+    sched.safeguards.check_kill_switch_triggers = MagicMock(return_value=False)
+    sched.safeguards.check_daily_loss_limit = MagicMock(return_value=True)
+    # Safeguards reject NVDA due to wide spread!
+    sched.provider.get_ticker_quote = MagicMock(return_value={"bid": 95.0, "ask": 105.0, "volume": 50000})
+
+    slate = ActionableSlate(
+        slate_id="a3_test",
+        timestamp="2026-12-10T16:01:00Z",
+        profile_name="US Production",
+        total_scanned=2,
+        portfolio_equity=100000.0,
+        max_daily_risk_pct=2.0,
+        max_daily_dollar_risk=2000.0,
+        selected_trades=[
+            PositionAllocation(
+                symbol="NVDA", shares=100, dollar_risk=220.0,
+                entry_price=100.2, stop_loss=98.0, take_profit_1=104.0, take_profit_2=108.0,
+                setup=s_ok,
+            )
+        ],
+        rejected_trades=[
+            RejectionRecord(
+                symbol="SLV", rejection_code="LATE_CHASE",
+                reason="LATE_CHASE: ext 2.0% vs tol 1.0%", setup=s_lc,
+                details={"is_late_chase_only": True, "all_failed_codes": ["LATE_CHASE"]},
+            )
+        ],
+    )
+
+    def _fake_eval(setups, total_scanned=0, open_positions=None):
+        record_forward_test_ledger(setups, sched.cfg, slate=slate, ledger_path="logs/forward_test_ledger.jsonl")
+        return slate
+
+    sched.pipeline.evaluate_setups = _fake_eval
+    sched.send_telegram_alert = MagicMock(return_value=False)
+    sched.scan_and_alert(force=True)
+
+    rows = [json.loads(ln) for ln in (tmp_path / "logs" / "forward_test_ledger.jsonl").read_text().splitlines() if ln.strip()]
+    by_sym = {r["symbol"]: r for r in rows}
+    assert by_sym["SLV"]["bucket"] == "LATE_CHASE_SHADOW"
+    # NVDA was demoted by safeguards -> ledger must reconcile status to REJECTED!
+    assert by_sym["NVDA"]["status"] == "REJECTED"
+    assert by_sym["NVDA"]["code"] == "SAFEGUARD_REJECTED"
