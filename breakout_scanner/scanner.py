@@ -1099,7 +1099,7 @@ class MultiSymbolScanner:
         setup.options_eligible = False
         setup.options_status = "UNDERLYING_UNVALIDATED"
 
-    def report(self, setups: List[Setup]):
+    def report(self, setups: List[Setup], slate: Optional[Any] = None):
         stats = getattr(self, "last_scan_stats", None)
         if stats:
             total_sym = stats.get("total", 0)
@@ -1112,9 +1112,22 @@ class MultiSymbolScanner:
                 failed_str = ", ".join(failed_syms[:10]) + ("..." if len(failed_syms) > 10 else "")
                 print(f"\n\033[91m⚠️  SCAN INCOMPLETE: {with_data}/{total_sym} symbols had data (failed: {failed_str}). Do NOT read 'no signals' as a quiet market.\033[0m")
 
+        from .slate import partition_fresh_setups
+
+        allow_shorts = bool(self.cfg.get("breakout", {}).get("allow_shorts", True)) if self.cfg else True
         active_setups = [s for s in setups if s.state in (State.BUY, State.SELL)]
-        fresh_setups = [s for s in active_setups if s.is_fresh_entry]
-        progress_setups = [s for s in active_setups if not s.is_fresh_entry]
+        if slate is not None:
+            fresh_setups, fresh_rejected_setups = partition_fresh_setups(
+                setups,
+                slate=slate,
+                allow_shorts=allow_shorts,
+            )
+            fresh_and_rej_syms = {s.symbol for s in fresh_setups} | {s.symbol for s, _ in fresh_rejected_setups}
+            progress_setups = [s for s in active_setups if not s.is_fresh_entry and s.symbol not in fresh_and_rej_syms]
+        else:
+            fresh_setups = [s for s in active_setups if s.is_fresh_entry]
+            fresh_rejected_setups = []
+            progress_setups = [s for s in active_setups if not s.is_fresh_entry]
 
         prov_count = sum(1 for s in setups if getattr(s, 'provisional_data_incomplete', False))
         if prov_count > 0:
@@ -1142,6 +1155,11 @@ class MultiSymbolScanner:
         else:
             for s in fresh_setups:
                 print(self.format_active_setup(s, is_fresh=True))
+
+        if fresh_rejected_setups:
+            print("\n⚠️  Fresh but rejected:")
+            for s, rej_reason in fresh_rejected_setups:
+                print(f"  ⚠️  {s.symbol:<8} | {rej_reason}")
 
         print("\n=======================================================")
         print(" SECTION 2B: 🔒 TRADES IN PROGRESS (Holders Only — Do Not Chase)")

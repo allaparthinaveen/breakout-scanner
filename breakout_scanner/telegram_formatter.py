@@ -559,42 +559,15 @@ def format_scan_report_html(
     if effective_open_positions is None and slate is not None and hasattr(slate, "open_positions"):
         effective_open_positions = slate.open_positions
 
-    fresh_setups: List[Setup] = []
-    fresh_rejected_setups: List[Tuple[Setup, str]] = []
+    from .slate import partition_fresh_setups
+
+    fresh_setups, fresh_rejected_setups = partition_fresh_setups(
+        setups,
+        slate=slate,
+        allow_shorts=allow_shorts,
+    )
     progress_setups: List[Tuple[Setup, bool]] = []  # (Setup, is_risk_blocked)
-    fresh_syms = set()
-
-    for s in active_setups:
-        # P0-1 Risk Filtering Gate (preserved identically)
-        if slate is not None:
-            is_risk_approved = (s.symbol in approved_symbols)
-        else:
-            is_risk_approved = (
-                not getattr(s, "earnings_warning", False)
-                and (s.risk_pct is None or s.risk_pct <= 5.0)
-                and (getattr(s, "friction_r", None) is None or s.friction_r <= 0.15)
-            )
-
-        if getattr(s, "safeguard_rejected", False) or s.symbol in rejected_map:
-            is_risk_approved = False
-
-        is_confirmed = not getattr(s, "requires_confirmation", False)
-
-        # Section 2A Criteria: Fresh + Confirmed + Risk Approved
-        if s.is_fresh_entry and is_confirmed and is_risk_approved:
-            fresh_setups.append(s)
-            fresh_syms.add(s.symbol)
-        else:
-            is_fresh_candle = (s.bars_since_breakout is None or s.bars_since_breakout <= 1)
-            if (s.is_fresh_entry or is_fresh_candle) and is_confirmed and not is_risk_approved:
-                if s.symbol in rejected_map or getattr(s, "safeguard_rejected", False):
-                    rej_msg = (
-                        rejected_map.get(s.symbol)
-                        or getattr(s, "safeguard_rejection_reason", None)
-                        or getattr(s, "failure_reason", None)
-                        or "REJECTED_BY_SAFEGUARDS"
-                    )
-                    fresh_rejected_setups.append((s, rej_msg))
+    fresh_syms = {s.symbol for s in fresh_setups}
 
     # Section 2B: TRADES IN PROGRESS (persisted positions store / legacy fallback — preserved identically)
     if effective_open_positions is not None:
@@ -720,6 +693,12 @@ def format_scan_report_html(
         blocks.append(sec_2b_head)
         for s, risk_blocked in progress_setups:
             blocks.append(_render_active_trade_card(s, curr_sym, risk_blocked=risk_blocked))
+
+    # When Section 2A had approved trades, still show Fresh but rejected in its own separate block
+    if fresh_setups and fresh_rejected_setups:
+        blocks.append("⚠️ <b>Fresh but rejected:</b>")
+        for s, r_reason in fresh_rejected_setups:
+            blocks.append(_render_rejected_fresh_card(s, r_reason, curr_sym))
 
     # 3. Section 2C — Exits & Management Events
     if exit_events:

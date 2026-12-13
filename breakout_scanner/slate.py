@@ -514,3 +514,76 @@ class SlatePipeline:
             total_scanned=len(symbols),
             open_positions=open_positions,
         )
+
+
+def partition_fresh_setups(
+    setups: List[Setup],
+    slate: Optional[Any] = None,
+    allow_shorts: bool = True,
+) -> tuple[List[Setup], List[tuple[Setup, str]]]:
+    """
+    A1 Single Source of Truth for splitting fresh setups into:
+      - fresh_approved: strictly setups selected by `slate.selected_trades` (when slate is provided),
+        or legacy risk-approved fresh setups when `slate is None`.
+      - fresh_rejected: fresh candidate setups rejected by slate/safeguards with their exact reason.
+
+    Shared by Telegram renderer, console `scanner.py report()`, EOD summary, and parity checks.
+    """
+    active_setups = [s for s in setups if s.state in (State.BUY, State.SELL)]
+    if not allow_shorts:
+        active_setups = [
+            s for s in active_setups
+            if s.state == State.BUY and s.direction == 1 and s.entry is not None
+        ]
+
+    approved_symbols = set()
+    rejected_map: Dict[str, str] = {}
+    if slate is not None:
+        if hasattr(slate, "selected_trades") and slate.selected_trades is not None:
+            approved_symbols = {a.symbol for a in slate.selected_trades}
+        if hasattr(slate, "rejected_trades") and slate.rejected_trades:
+            for r in slate.rejected_trades:
+                r_sym = getattr(r, "symbol", None)
+                r_reason = getattr(r, "reason", None) or getattr(r, "rejection_code", "REJECTED")
+                if r_sym:
+                    rejected_map[r_sym] = str(r_reason)
+        if hasattr(slate, "suppressed_trades") and slate.suppressed_trades:
+            for sp in slate.suppressed_trades:
+                sp_sym = getattr(sp, "symbol", None)
+                sp_reason = getattr(sp, "reason", None) or getattr(sp, "suppression_code", "SUPPRESSED")
+                if sp_sym and sp_sym not in rejected_map:
+                    rejected_map[sp_sym] = str(sp_reason)
+
+    fresh_approved: List[Setup] = []
+    fresh_rejected: List[tuple[Setup, str]] = []
+
+    for s in active_setups:
+        if slate is not None:
+            is_risk_approved = s.symbol in approved_symbols
+        else:
+            is_risk_approved = (
+                not getattr(s, "earnings_warning", False)
+                and (s.risk_pct is None or s.risk_pct <= 5.0)
+                and (getattr(s, "friction_r", None) is None or s.friction_r <= 0.15)
+            )
+
+        if getattr(s, "safeguard_rejected", False) or s.symbol in rejected_map:
+            is_risk_approved = False
+
+        is_confirmed = not getattr(s, "requires_confirmation", False)
+
+        if s.is_fresh_entry and is_confirmed and is_risk_approved:
+            fresh_approved.append(s)
+        else:
+            is_fresh_candle = (s.bars_since_breakout is None or s.bars_since_breakout <= 1)
+            if (s.is_fresh_entry or is_fresh_candle) and is_confirmed and not is_risk_approved:
+                if s.symbol in rejected_map or getattr(s, "safeguard_rejected", False):
+                    rej_msg = (
+                        rejected_map.get(s.symbol)
+                        or getattr(s, "safeguard_rejection_reason", None)
+                        or getattr(s, "failure_reason", None)
+                        or "REJECTED_BY_SAFEGUARDS"
+                    )
+                    fresh_rejected.append((s, rej_msg))
+
+    return fresh_approved, fresh_rejected
