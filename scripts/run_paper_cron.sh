@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Shadow Paper-Trading Cron Runner (macOS, Asia/Singapore local time)
+# Shadow Paper-Trading Cron Runner (portable: macOS & Linux/EC2)
 # Strictly zero live broker orders & zero production Telegram alerts.
 set -euo pipefail
 
-REPO_DIR="/Users/naveenallaparthi/github/breakout-scanner"
-PY="$REPO_DIR/venv/bin/python"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="${PAPER_PYTHON:-$REPO_DIR/venv/bin/python}"
+if [[ ! -x "$PY" && -x "$HOME/breakout-scanner/venv/bin/python" ]]; then
+  PY="$HOME/breakout-scanner/venv/bin/python"
+fi
 LOG_DIR="$REPO_DIR/data/paper_trading"
 LOG_FILE="$LOG_DIR/cron.log"
 MODE="${1:-premarket}"
