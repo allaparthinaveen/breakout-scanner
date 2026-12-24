@@ -35,14 +35,16 @@ def build_armed_candidates(
     session_date: str,
     max_atr_below_pivot: float = 1.0,
     now_utc: Optional[datetime] = None,
+    market: str = "US",
 ) -> List[ArmedCandidate]:
     """
-    Extracts armable long US setups from existing 1H scan output:
+    Extracts armable long setups from existing 1H scan output for US or NSE:
       - state == CONTRACTION, OR
       - current_price within `max_atr_below_pivot` * ATR below `pivot`.
     Requires positive pivot, positive structural stop (< pivot), and positive ATR.
     """
     now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
+    mkt = str(market or "US").strip().upper()
     armed: List[ArmedCandidate] = []
     seen = set()
 
@@ -50,8 +52,11 @@ def build_armed_candidates(
         sym = str(getattr(s, "symbol", "") or "").strip().upper()
         if not sym or sym in seen:
             continue
-        # Strictly US equities (skip .NS/.BO/-USD)
-        if sym.endswith(".NS") or sym.endswith(".BO") or "-USD" in sym:
+        is_nse = sym.endswith(".NS") or sym.endswith(".BO")
+        is_crypto = "-USD" in sym
+        if mkt == "US" and (is_nse or is_crypto):
+            continue
+        if mkt == "NSE" and not is_nse:
             continue
 
         state_obj = getattr(s, "state", None)

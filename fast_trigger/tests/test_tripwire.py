@@ -1,0 +1,160 @@
+"""Unit tests for Live Breakout Tripwire (US Alpaca + NSE Upstox, anti-wick, dedupe, live .env reload)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from fast_trigger.armed import ArmedCandidate, build_armed_candidates
+from fast_trigger.tripwire import (
+    LiveTripwireMonitor,
+    TripwireConfig,
+    UpstoxInstrumentResolver,
+    _read_fresh_env_value,
+    fetch_upstox_live_prices,
+    format_tripwire_telegram_html,
+    save_armed_from_scan,
+)
+
+
+def _mock_setup(symbol: str, state: str, price: float, pivot: float, support: float, atr: float, score: float = 85.0):
+    return SimpleNamespace(
+        symbol=symbol,
+        state=SimpleNamespace(value=state),
+        current_price=price,
+        entry=price,
+        breakout_level=pivot,
+        resistance=pivot,
+        support=support,
+        stop=round(support * 0.9975, 4),
+        atr=atr,
+        composite_score=score,
+    )
+
+
+def test_build_armed_candidates_supports_both_us_and_nse() -> None:
+    setups = [
+        _mock_setup("DIS", "CONTRACTION", 133.0, 134.0, 130.5, 2.0),
+        _mock_setup("RELIANCE.NS", "CONTRACTION", 1230.0, 1240.0, 1210.0, 15.0),
+        _mock_setup("BTC-USD", "CONTRACTION", 90000.0, 91000.0, 88000.0, 1500.0),
+    ]
+    us_armed = build_armed_candidates(setups, "2026-12-24", market="US")
+    nse_armed = build_armed_candidates(setups, "2026-12-24", market="NSE")
+    assert [c.symbol for c in us_armed] == ["DIS"]
+    assert [c.symbol for c in nse_armed] == ["RELIANCE.NS"]
+
+
+def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
+    sent_msgs = []
+    cfg = TripwireConfig(
+        enabled=True,
+        telegram_enabled=True,
+        confirm_ticks=2,
+        max_extension_pct=1.5,
+        data_dir=str(tmp_path),
+    )
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent_msgs.append(m), True)[1])
+    cand = ArmedCandidate(
+        symbol="DIS", session_date="2026-12-24", pivot=134.0, structural_stop=130.5,
+        atr=2.0, score=88.0, time_armed_utc="2026-12-24T15:31:00+00:00",
+    )
+
+    # Tick 1 above pivot -> armed streak = 1 (not fired yet)
+    assert mon.evaluate_prices("US", [cand], {"DIS": 134.20}, "Alpaca Live (IEX)") == []
+    assert len(sent_msgs) == 0
+
+    # Tick 2 dips back below pivot -> fake wick! Streak resets to 0
+    assert mon.evaluate_prices("US", [cand], {"DIS": 133.90}, "Alpaca Live (IEX)") == []
+    assert len(sent_msgs) == 0
+
+    # Tick 3 above pivot -> streak = 1
+    assert mon.evaluate_prices("US", [cand], {"DIS": 134.15}, "Alpaca Live (IEX)") == []
+
+    # Tick 4 still above pivot -> streak = 2 -> FIRES once + sends Telegram + logs JSONL!
+    evs = mon.evaluate_prices("US", [cand], {"DIS": 134.35}, "Alpaca Live (IEX)")
+    assert len(evs) == 1
+    assert evs[0].symbol == "DIS"
+    assert evs[0].live_price == 134.35
+    assert len(sent_msgs) == 1
+    assert "LIVE BREAKOUT TRIPWIRE — DIS" in sent_msgs[0]
+
+    # Tick 5 higher -> strictly DEDUPED (no repeat Telegram!)
+    assert mon.evaluate_prices("US", [cand], {"DIS": 135.00}, "Alpaca Live (IEX)") == []
+    assert len(sent_msgs) == 1
+
+    # Verify persisted JSONL event
+    lines = (tmp_path / "tripwire_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["symbol"] == "DIS"
+
+
+def test_max_extension_guard_blocks_late_gap_alert(tmp_path: Path) -> None:
+    cfg = TripwireConfig(enabled=True, telegram_enabled=False, confirm_ticks=1, max_extension_pct=1.5, data_dir=str(tmp_path))
+    mon = LiveTripwireMonitor(cfg=cfg)
+    cand = ArmedCandidate(
+        symbol="DIS", session_date="2026-12-24", pivot=134.0, structural_stop=130.5,
+        atr=2.0, score=88.0, time_armed_utc="2026-12-24T15:31:00+00:00",
+    )
+    # $137.00 is +2.24% above $134.00 (> 1.5% cap) -> must NOT fire late chase alert!
+    assert mon.evaluate_prices("US", [cand], {"DIS": 137.00}, "Alpaca Live (IEX)") == []
+
+
+def test_live_dotenv_reload_without_daemon_restart(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("UPSTOX_ACCESS_TOKEN=token_day1\n", encoding="utf-8")
+    assert _read_fresh_env_value(["UPSTOX_ACCESS_TOKEN"], env_path=str(env_file)) == "token_day1"
+
+    # Simulate user updating EC2 .env next morning without restarting service
+    env_file.write_text("UPSTOX_ACCESS_TOKEN=token_day2\n", encoding="utf-8")
+    assert _read_fresh_env_value(["UPSTOX_ACCESS_TOKEN"], env_path=str(env_file)) == "token_day2"
+
+
+def test_upstox_ltp_parsing_and_single_401_expiry_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("UPSTOX_ACCESS_TOKEN=live_tok\n", encoding="utf-8")
+
+    resolver = UpstoxInstrumentResolver(str(tmp_path / "inst.json"))
+    (tmp_path / "inst.json").write_text(json.dumps({"RELIANCE": "NSE_EQ|INE002A01018"}), encoding="utf-8")
+
+    # 1. Valid Upstox LTP response
+    mock_ok = MagicMock(status_code=200)
+    mock_ok.raise_for_status.return_value = None
+    mock_ok.json.return_value = {
+        "status": "success",
+        "data": {
+            "NSE_EQ:RELIANCE": {
+                "last_price": 1245.5,
+                "instrument_token": "NSE_EQ|INE002A01018",
+            }
+        },
+    }
+    monkeypatch.setattr("fast_trigger.tripwire.requests.get", lambda *a, **kw: mock_ok)
+    prices, err = fetch_upstox_live_prices(["RELIANCE.NS"], resolver=resolver, env_path=str(env_file))
+    assert err is None
+    assert prices == {"RELIANCE.NS": 1245.5}
+
+    # 2. Expired token (401) sends ONLY ONE Telegram reminder per NSE session
+    (tmp_path / "upstox_nse_instruments.json").write_text(
+        json.dumps({"RELIANCE": "NSE_EQ|INE002A01018"}), encoding="utf-8"
+    )
+    save_armed_from_scan(
+        "NSE",
+        [_mock_setup("RELIANCE.NS", "CONTRACTION", 1230.0, 1240.0, 1210.0, 15.0)],
+        session_date="2026-12-24",
+        data_dir=str(tmp_path),
+    )
+    mock_401 = MagicMock(status_code=401)
+    monkeypatch.setattr("fast_trigger.tripwire.requests.get", lambda *a, **kw: mock_401)
+    notices = []
+    cfg = TripwireConfig(enabled=True, telegram_enabled=True, data_dir=str(tmp_path))
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (notices.append(m), True)[1], env_path=str(env_file))
+
+    r1 = mon.poll_market_once("NSE")
+    r2 = mon.poll_market_once("NSE")
+    assert r1["error"] == "UPSTOX_TOKEN_EXPIRED_401"
+    assert r2["error"] == "UPSTOX_TOKEN_EXPIRED_401"
+    assert len(notices) == 1
+    assert "UPSTOX TOKEN EXPIRED" in notices[0]

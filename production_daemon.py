@@ -530,6 +530,41 @@ class CloudDaemonRunner:
         # Periodic telemetry pulse every 10 minutes (keeps local disk telemetry fresh during deep sleep)
         schedule.every(10).minutes.do(lambda: self.heartbeat.beat(force=True))
 
+        # Feature-flagged Live Breakout Tripwire thread (US Alpaca IEX + NSE Upstox LTP; default OFF)
+        try:
+            from fast_trigger.tripwire import LiveTripwireMonitor, TripwireConfig
+            tw_cfg = TripwireConfig.from_env()
+            if tw_cfg.enabled:
+                tw_monitor = LiveTripwireMonitor(cfg=tw_cfg)
+
+                def _tripwire_loop():
+                    from zoneinfo import ZoneInfo
+                    while self.running:
+                        try:
+                            now_dt = pd.Timestamp.now(tz="UTC")
+                            open_mkts = self.orchestrator.get_active_markets(dt=now_dt, include_recent_close=False)
+                            for mkt in open_mkts:
+                                if mkt not in ("US", "NSE"):
+                                    continue
+                                tz_n = "America/New_York" if mkt == "US" else "Asia/Kolkata"
+                                local_min = now_dt.to_pydatetime().astimezone(ZoneInfo(tz_n)).minute
+                                # Blackout during hourly 1H scan window (zero contention)
+                                if (mkt == "US" and local_min in (30, 31, 32)) or (mkt == "NSE" and local_min in (15, 16, 17)):
+                                    continue
+                                tw_monitor.poll_market_once(mkt, now_utc=now_dt.to_pydatetime())
+                        except Exception as tw_exc:
+                            self.logger.debug(f"[TRIPWIRE] Poll tick error: {tw_exc}")
+                        time.sleep(tw_cfg.poll_interval_sec)
+
+                import threading
+                threading.Thread(target=_tripwire_loop, name="LiveTripwireMonitorThread", daemon=True).start()
+                self.logger.info(
+                    f"⚡ [TRIPWIRE] Live Breakout Tripwire ACTIVE (poll={tw_cfg.poll_interval_sec}s, "
+                    f"confirm_ticks={tw_cfg.confirm_ticks}, telegram={'ON' if tw_cfg.telegram_enabled else 'OFF'})"
+                )
+        except Exception as tw_init_exc:
+            self.logger.warning(f"⚠️ [TRIPWIRE] Failed to initialize live tripwire thread: {tw_init_exc}")
+
         now_utc = pd.Timestamp.now(tz="UTC")
         active = self.orchestrator.get_active_markets(dt=now_utc, include_recent_close=False)
         closed = [m for m in self.markets if m not in active]
@@ -583,6 +618,12 @@ class CloudDaemonRunner:
                         log_event(event="session_open", market=op_m, component="market_session", message=f"Market session opened for {op_m}")
                     for cl_m in closed_now:
                         log_event(event="session_close", market=cl_m, component="market_session", message=f"Market session closed for {cl_m}")
+                        if os.getenv("FAST_TRIGGER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+                            try:
+                                from fast_trigger.tripwire import clear_armed_for_market
+                                clear_armed_for_market(cl_m)
+                            except Exception:
+                                pass
                     self.previous_active_markets = curr_active
                 except Exception:
                     pass

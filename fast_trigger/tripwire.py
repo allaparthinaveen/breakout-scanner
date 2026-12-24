@@ -1,0 +1,545 @@
+"""
+Live Breakout Tripwire Engine (`fast_trigger/tripwire.py`)
+==========================================================
+Monitors ONLY the ~5-15 armed coiled VCP setups saved after each 1H scan and
+fires a single deduped live Telegram alert the moment price crosses above the
+breakout pivot (`live_price > pivot`) without waiting for the 1H candle close:
+
+  - US  : Alpaca real-time IEX `/v2/stocks/trades/latest` (1 single batch call)
+  - NSE : Upstox real-time `/v2/market-quote/ltp` (1 single batch call, real
+          exchange LTP; auto-reloads `UPSTOX_ACCESS_TOKEN` from `.env` daily
+          with ZERO daemon restart required!)
+
+Safety guards:
+  1. Anti-wick guard: requires `confirm_ticks` consecutive polls above pivot
+     (default 2 polls x 30s = ~60s hold above pivot) to filter 1-second spikes.
+  2. Max-extension guard: skips already-extended gaps (`> max_ext_pct`, default 1.5%).
+  3. Per-session dedupe: fires at most ONCE per `(market, session_date, symbol, pivot)`.
+  4. Event logging: appends every trigger to `data/fast_trigger/tripwire_events.jsonl`
+     so we can objectively evaluate live win rate & fakeout rate.
+  5. Token expiry notice: sends ONE polite Telegram alert per NSE session if Upstox
+     returns HTTP 401 (never crashes, never spams).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import gzip
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from dotenv import dotenv_values, find_dotenv
+import requests
+
+from .armed import ArmedCandidate, ArmedListStore, build_armed_candidates
+
+logger = logging.getLogger("fast_trigger.tripwire")
+
+ALPACA_LATEST_TRADES_URL = "https://data.alpaca.markets/v2/stocks/trades/latest"
+UPSTOX_NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+UPSTOX_LTP_URL = "https://api.upstox.com/v2/market-quote/ltp"
+
+
+@dataclass
+class TripwireConfig:
+    enabled: bool = False
+    telegram_enabled: bool = False
+    poll_interval_sec: int = 30
+    confirm_ticks: int = 2
+    max_extension_pct: float = 1.5
+    min_score_to_alert: float = 0.0
+    alpaca_feed: str = "iex"
+    data_dir: str = "data/fast_trigger"
+
+    @classmethod
+    def from_env(cls) -> "TripwireConfig":
+        env_p = find_dotenv(usecwd=True)
+        vals = dotenv_values(env_p) if env_p else {}
+
+        def _get(key: str, default: str = "") -> str:
+            v = os.getenv(key)
+            if v is not None and str(v).strip() != "":
+                return str(v).strip()
+            v2 = vals.get(key)
+            return str(v2).strip() if v2 is not None else default
+
+        def _bool(key: str, default: bool = False) -> bool:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            return raw.lower() in ("1", "true", "yes", "on")
+
+        poll_s = max(15, min(300, int(_get("FAST_TRIGGER_POLL_SEC", "30") or "30")))
+        ticks = max(1, min(5, int(_get("FAST_TRIGGER_CONFIRM_TICKS", "2") or "2")))
+        max_ext = float(_get("FAST_TRIGGER_MAX_EXT_PCT", "1.5") or "1.5")
+        min_sc = float(_get("FAST_TRIGGER_MIN_SCORE", "0") or "0")
+        feed = _get("FAST_TRIGGER_ALPACA_FEED", "iex").lower()
+        if feed not in ("iex", "sip", "delayed_sip"):
+            feed = "iex"
+
+        return cls(
+            enabled=_bool("FAST_TRIGGER_ENABLED", False),
+            telegram_enabled=_bool("FAST_TRIGGER_TELEGRAM_ENABLED", False),
+            poll_interval_sec=poll_s,
+            confirm_ticks=ticks,
+            max_extension_pct=max_ext,
+            min_score_to_alert=min_sc,
+            alpaca_feed=feed,
+            data_dir=_get("FAST_TRIGGER_DATA_DIR", "data/fast_trigger") or "data/fast_trigger",
+        )
+
+
+@dataclass
+class TripwireEvent:
+    market: str
+    session_date: str
+    symbol: str
+    pivot: float
+    live_price: float
+    extension_pct: float
+    structural_stop: float
+    risk_pct: float
+    tp1_ref: float
+    tp2_ref: float
+    atr: float
+    score: float
+    provider: str
+    confirm_ticks: int
+    time_armed_utc: str
+    triggered_at_utc: str
+
+
+def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -> str:
+    """
+    Reads the latest value for any of `keys`, preferring the `.env` file on disk
+    so daily Upstox token updates take effect WITHOUT restarting the daemon!
+    Falls back to `os.environ` if not present in `.env`.
+    """
+    path = env_path or find_dotenv(usecwd=True)
+    if not path and (Path.cwd() / ".env").is_file():
+        path = str(Path.cwd() / ".env")
+    if path and Path(path).is_file():
+        try:
+            file_vals = dotenv_values(path)
+            for k in keys:
+                val = file_vals.get(k)
+                if val and str(val).strip():
+                    return str(val).strip()
+        except Exception:
+            pass
+    for k in keys:
+        val = os.getenv(k)
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def get_armed_store_path(market: str, data_dir: str = "data/fast_trigger") -> str:
+    m = market.strip().lower()
+    return str(Path(data_dir) / f"armed_list_{m}.json")
+
+
+def save_armed_from_scan(
+    market: str,
+    setups: Sequence[Any],
+    session_date: str,
+    data_dir: str = "data/fast_trigger",
+    max_atr_below_pivot: float = 1.0,
+) -> int:
+    """
+    Called by scheduler.py at the end of a US or NSE 1H scan when FAST_TRIGGER_ENABLED=true.
+    Atomically stores coiled CONTRACTION / near-pivot candidates for live tripwire polling.
+    """
+    mkt = market.strip().upper()
+    if mkt not in ("US", "NSE"):
+        return 0
+    cands = build_armed_candidates(
+        setups,
+        session_date=session_date,
+        max_atr_below_pivot=max_atr_below_pivot,
+        market=mkt,
+    )
+    store = ArmedListStore(get_armed_store_path(mkt, data_dir))
+    store.save(session_date=session_date, candidates=cands)
+    return len(cands)
+
+
+def clear_armed_for_market(market: str, data_dir: str = "data/fast_trigger") -> None:
+    mkt = market.strip().upper()
+    if mkt not in ("US", "NSE"):
+        return
+    ArmedListStore(get_armed_store_path(mkt, data_dir)).clear_session()
+
+
+class UpstoxInstrumentResolver:
+    """
+    Downloads and caches Upstox's official NSE equity instrument master (`NSE.json.gz`)
+    once per 24 hours to map Yahoo-style symbols (`RELIANCE.NS`) -> `NSE_EQ|INE002A01018`.
+    """
+
+    def __init__(self, cache_path: str = "data/fast_trigger/upstox_nse_instruments.json") -> None:
+        self.cache_path = Path(cache_path)
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._mapping: Dict[str, str] = {}
+
+    def _is_cache_fresh(self) -> bool:
+        if not self.cache_path.is_file():
+            return False
+        age_sec = datetime.now(timezone.utc).timestamp() - self.cache_path.stat().st_mtime
+        return age_sec < 86400  # Refresh max once per 24h
+
+    def load_mapping(self, force_refresh: bool = False) -> Dict[str, str]:
+        if self._mapping and not force_refresh and self._is_cache_fresh():
+            return self._mapping
+
+        if not force_refresh and self._is_cache_fresh():
+            try:
+                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data:
+                    self._mapping = data
+                    return self._mapping
+            except Exception:
+                pass
+
+        try:
+            resp = requests.get(UPSTOX_NSE_INSTRUMENTS_URL, timeout=30)
+            resp.raise_for_status()
+            instruments = json.loads(gzip.decompress(resp.content).decode("utf-8"))
+            mapping: Dict[str, str] = {}
+            for item in instruments:
+                if item.get("segment") == "NSE_EQ" and item.get("trading_symbol") and item.get("instrument_key"):
+                    tsym = str(item["trading_symbol"]).strip().upper()
+                    mapping[tsym] = str(item["instrument_key"]).strip()
+            if mapping:
+                tmp = self.cache_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(mapping), encoding="utf-8")
+                os.replace(tmp, self.cache_path)
+                self._mapping = mapping
+                logger.info(f"[tripwire] Cached {len(mapping)} Upstox NSE_EQ instrument keys.")
+        except Exception as exc:
+            logger.warning(f"[tripwire] Failed to refresh Upstox NSE instrument master: {type(exc).__name__}")
+            if self.cache_path.is_file():
+                try:
+                    self._mapping = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        return self._mapping
+
+    def resolve(self, symbols: Sequence[str]) -> Dict[str, str]:
+        """Returns {original_symbol: instrument_key}, e.g. {'RELIANCE.NS': 'NSE_EQ|INE002A01018'}."""
+        mapping = self.load_mapping()
+        resolved: Dict[str, str] = {}
+        for sym in symbols:
+            base = sym.upper().replace(".NS", "").replace(".BO", "").strip()
+            if base in mapping:
+                resolved[sym] = mapping[base]
+        return resolved
+
+
+def fetch_alpaca_live_prices(
+    symbols: Sequence[str],
+    feed: str = "iex",
+    env_path: Optional[str] = None,
+) -> Tuple[Dict[str, float], Optional[str]]:
+    """
+    Single batch HTTP call to Alpaca `/v2/stocks/trades/latest` for US armed symbols.
+    Returns (prices_dict, error_code_or_none).
+    """
+    if not symbols:
+        return {}, None
+    key = _read_fresh_env_value(["ALPACA_API_KEY", "APCA_API_KEY_ID", "OPTIONS_ALPACA_KEY_ID"], env_path)
+    secret = _read_fresh_env_value(["ALPACA_SECRET_KEY", "APCA_API_SECRET_KEY", "OPTIONS_ALPACA_SECRET"], env_path)
+    if not key or not secret:
+        return {}, "MISSING_ALPACA_KEYS"
+
+    headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
+    params = {"symbols": ",".join(symbols), "feed": feed}
+    try:
+        resp = requests.get(ALPACA_LATEST_TRADES_URL, headers=headers, params=params, timeout=10)
+        if resp.status_code == 401:
+            return {}, "ALPACA_401"
+        if resp.status_code == 429:
+            return {}, "ALPACA_429"
+        resp.raise_for_status()
+        trades = resp.json().get("trades") or {}
+        out: Dict[str, float] = {}
+        for sym in symbols:
+            tr = trades.get(sym)
+            if isinstance(tr, dict) and tr.get("p") is not None:
+                px = float(tr["p"])
+                if px > 0:
+                    out[sym] = px
+        return out, None
+    except Exception as exc:
+        return {}, f"ALPACA_ERR:{type(exc).__name__}"
+
+
+def fetch_upstox_live_prices(
+    symbols: Sequence[str],
+    resolver: UpstoxInstrumentResolver,
+    env_path: Optional[str] = None,
+) -> Tuple[Dict[str, float], Optional[str]]:
+    """
+    Single batch HTTP call to Upstox `/v2/market-quote/ltp` for NSE armed symbols.
+    Dynamically re-reads `UPSTOX_ACCESS_TOKEN` / `OPTIONS_NSE_UPSTOX_ACCESS_TOKEN`
+    from `.env` so daily token updates require ZERO daemon restart.
+    Returns (prices_dict, error_code_or_none).
+    """
+    if not symbols:
+        return {}, None
+    token = _read_fresh_env_value(["UPSTOX_ACCESS_TOKEN", "OPTIONS_NSE_UPSTOX_ACCESS_TOKEN"], env_path)
+    if not token:
+        return {}, "MISSING_UPSTOX_TOKEN"
+
+    sym_to_key = resolver.resolve(symbols)
+    if not sym_to_key:
+        return {}, "NO_INSTRUMENT_KEYS"
+
+    keys_csv = ",".join(sym_to_key.values())
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    try:
+        resp = requests.get(UPSTOX_LTP_URL, headers=headers, params={"instrument_key": keys_csv}, timeout=10)
+        if resp.status_code == 401:
+            return {}, "UPSTOX_TOKEN_EXPIRED_401"
+        if resp.status_code == 429:
+            return {}, "UPSTOX_429"
+        resp.raise_for_status()
+        data = resp.json().get("data") or {}
+
+        # Upstox keys response entries either as "NSE_EQ:RELIANCE" or include "instrument_token": "NSE_EQ|INE..."
+        token_to_px: Dict[str, float] = {}
+        tsym_to_px: Dict[str, float] = {}
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            ltp = v.get("last_price")
+            if ltp is None:
+                continue
+            px = float(ltp)
+            if px <= 0:
+                continue
+            inst_tok = v.get("instrument_token")
+            if inst_tok:
+                token_to_px[str(inst_tok)] = px
+            if ":" in str(k):
+                tsym_to_px[str(k).split(":", 1)[1].upper()] = px
+
+        out: Dict[str, float] = {}
+        for sym, inst_key in sym_to_key.items():
+            base = sym.upper().replace(".NS", "").replace(".BO", "").strip()
+            if inst_key in token_to_px:
+                out[sym] = token_to_px[inst_key]
+            elif base in tsym_to_px:
+                out[sym] = tsym_to_px[base]
+        return out, None
+    except Exception as exc:
+        return {}, f"UPSTOX_ERR:{type(exc).__name__}"
+
+
+def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
+    cur = "₹" if ev.market == "NSE" else "$"
+    return (
+        f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})\n"
+        f"<i>Armed 1H VCP Pivot Crossed Live · {ev.provider}</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)\n"
+        f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>\n"
+        f"• <b>Structural Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)\n"
+        f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>\n"
+        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Score:</b> {ev.score:.0f}\n"
+        f"<i>⚠️ Early live watch alert — verify chart & volume before entry (paper / manual review).</i>"
+    )
+
+
+def dispatch_tripwire_telegram(message: str, env_path: Optional[str] = None) -> bool:
+    """Sends tripwire alert to dedicated tripwire Telegram target or default scanner targets."""
+    ded_tok = _read_fresh_env_value(["FAST_TRIGGER_TELEGRAM_BOT_TOKEN"], env_path)
+    ded_chat = _read_fresh_env_value(["FAST_TRIGGER_TELEGRAM_CHAT_ID"], env_path)
+    targets: List[Tuple[str, str]] = []
+    if ded_tok and ded_chat:
+        targets = [(ded_tok, ded_chat)]
+    else:
+        try:
+            from breakout_scanner.secrets import get_telegram_targets
+            targets = list(get_telegram_targets())
+        except Exception:
+            targets = []
+
+    if not targets:
+        logger.warning("[tripwire] No Telegram targets configured; alert not sent.")
+        return False
+
+    ok = True
+    for tok, cid in targets:
+        try:
+            res = requests.post(
+                f"https://api.telegram.org/bot{tok}/sendMessage",
+                json={"chat_id": cid, "text": message[:4000], "parse_mode": "HTML"},
+                timeout=10,
+            )
+            if not res.ok:
+                ok = False
+                logger.error(f"[tripwire] Telegram HTTP {res.status_code}")
+        except Exception as exc:
+            ok = False
+            logger.error(f"[tripwire] Telegram dispatch error: {type(exc).__name__}")
+    return ok
+
+
+class LiveTripwireMonitor:
+    """
+    Stateful live-quote tripwire monitor with:
+      - Consecutive-tick anti-wick confirmation
+      - Session-scoped deduplication (disk-persisted in tripwire_events.jsonl)
+      - 1-time-per-session Upstox 401 expiry notice
+    """
+
+    def __init__(
+        self,
+        cfg: Optional[TripwireConfig] = None,
+        telegram_sender: Optional[Callable[[str], bool]] = None,
+        env_path: Optional[str] = None,
+    ) -> None:
+        self.cfg = cfg or TripwireConfig.from_env()
+        self.env_path = env_path
+        self.data_dir = Path(self.cfg.data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.data_dir / "tripwire_events.jsonl"
+        self.resolver = UpstoxInstrumentResolver(str(self.data_dir / "upstox_nse_instruments.json"))
+        self.telegram_sender = telegram_sender or (lambda msg: dispatch_tripwire_telegram(msg, env_path=self.env_path))
+
+        self._tick_counts: Dict[Tuple[str, str, str], int] = {}
+        self._fired_keys: set = self._load_fired_keys()
+        self._token_alerted_sessions: set = set()
+
+    def _load_fired_keys(self) -> set:
+        keys = set()
+        if not self.events_path.is_file():
+            return keys
+        for ln in self.events_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+                keys.add((obj.get("market"), obj.get("session_date"), obj.get("symbol")))
+            except Exception:
+                continue
+        return keys
+
+    def _append_event(self, ev: TripwireEvent) -> None:
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(asdict(ev)) + "\n")
+
+    def evaluate_prices(
+        self,
+        market: str,
+        armed: Sequence[ArmedCandidate],
+        prices: Dict[str, float],
+        provider_label: str,
+        now_utc: Optional[datetime] = None,
+    ) -> List[TripwireEvent]:
+        """Pure state-machine evaluation of live prices against armed pivots."""
+        mkt = market.strip().upper()
+        now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
+        fired_now: List[TripwireEvent] = []
+
+        for cand in armed:
+            key = (mkt, cand.session_date, cand.symbol)
+            if key in self._fired_keys:
+                continue
+            if cand.score < self.cfg.min_score_to_alert:
+                continue
+            px = prices.get(cand.symbol)
+            if px is None or px <= 0:
+                continue
+
+            if px > cand.pivot:
+                ext_pct = ((px - cand.pivot) / cand.pivot) * 100.0
+                if ext_pct > self.cfg.max_extension_pct:
+                    # Already ran too far (gap/late chase) — do not alert & mark skipped for session
+                    self._tick_counts[key] = 0
+                    continue
+
+                cnt = self._tick_counts.get(key, 0) + 1
+                self._tick_counts[key] = cnt
+                if cnt >= self.cfg.confirm_ticks:
+                    risk_ps = max(px - cand.structural_stop, 1e-6)
+                    risk_pct = (risk_ps / px) * 100.0
+                    ev = TripwireEvent(
+                        market=mkt,
+                        session_date=cand.session_date,
+                        symbol=cand.symbol,
+                        pivot=round(cand.pivot, 4),
+                        live_price=round(px, 4),
+                        extension_pct=round(ext_pct, 2),
+                        structural_stop=round(cand.structural_stop, 4),
+                        risk_pct=round(risk_pct, 2),
+                        tp1_ref=round(px + risk_ps, 4),
+                        tp2_ref=round(px + 2.0 * risk_ps, 4),
+                        atr=round(cand.atr, 4),
+                        score=round(cand.score, 1),
+                        provider=provider_label,
+                        confirm_ticks=cnt,
+                        time_armed_utc=cand.time_armed_utc,
+                        triggered_at_utc=now_iso,
+                    )
+                    self._fired_keys.add(key)
+                    self._append_event(ev)
+                    fired_now.append(ev)
+
+                    if self.cfg.telegram_enabled:
+                        self.telegram_sender(format_tripwire_telegram_html(ev))
+            else:
+                # Price dipped back below pivot -> reset anti-wick streak
+                self._tick_counts[key] = 0
+
+        return fired_now
+
+    def poll_market_once(self, market: str, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
+        """Loads armed list for `market`, fetches 1 batch live quote, evaluates tripwires."""
+        mkt = market.strip().upper()
+        store = ArmedListStore(get_armed_store_path(mkt, str(self.data_dir)))
+        armed = store.load()
+        if not armed:
+            return {"market": mkt, "armed": 0, "quoted": 0, "fired": 0, "error": None}
+
+        syms = [c.symbol for c in armed]
+        if mkt == "US":
+            prices, err = fetch_alpaca_live_prices(syms, feed=self.cfg.alpaca_feed, env_path=self.env_path)
+            provider = f"Alpaca Live ({self.cfg.alpaca_feed.upper()})"
+        elif mkt == "NSE":
+            prices, err = fetch_upstox_live_prices(syms, resolver=self.resolver, env_path=self.env_path)
+            provider = "Upstox Live NSE"
+            if err == "UPSTOX_TOKEN_EXPIRED_401":
+                sess_key = (mkt, armed[0].session_date)
+                if sess_key not in self._token_alerted_sessions:
+                    self._token_alerted_sessions.add(sess_key)
+                    logger.warning("[tripwire] Upstox token returned 401 Unauthorized.")
+                    if self.cfg.telegram_enabled:
+                        self.telegram_sender(
+                            "⚠️ <b>NSE LIVE TRIPWIRE PAUSED — UPSTOX TOKEN EXPIRED</b>\n"
+                            "Update <code>UPSTOX_ACCESS_TOKEN</code> in EC2 <code>.env</code> "
+                            "(auto-reloads on next 30s check — no restart needed!)."
+                        )
+        else:
+            return {"market": mkt, "armed": len(armed), "quoted": 0, "fired": 0, "error": "UNSUPPORTED_MARKET"}
+
+        if err and not prices:
+            logger.warning(f"[tripwire] [{mkt}] Live quote fetch error: {err}")
+            return {"market": mkt, "armed": len(armed), "quoted": 0, "fired": 0, "error": err}
+
+        events = self.evaluate_prices(mkt, armed, prices, provider_label=provider, now_utc=now_utc)
+        if events:
+            logger.info(f"[tripwire] [{mkt}] ⚡ Fired {len(events)} live breakout tripwire(s): {[e.symbol for e in events]}")
+        return {
+            "market": mkt,
+            "armed": len(armed),
+            "quoted": len(prices),
+            "fired": len(events),
+            "symbols_fired": [e.symbol for e in events],
+            "error": err,
+        }

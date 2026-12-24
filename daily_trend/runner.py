@@ -171,11 +171,8 @@ def main() -> None:
     ledger = DailyTrendPaperLedger(args.db)
     markets = ["US", "NSE"] if args.market == "all" else [args.market.upper()]
 
-    scorecards = []
-    if args.mode == "scorecard":
-        for m in markets:
-            scorecards.append(ledger.get_scorecard(get_market_config(m)))
-    else:
+    ran_scorecards: Dict[str, Dict[str, object]] = {}
+    if args.mode != "scorecard":
         for m in markets:
             res = run_market_eod(
                 m,
@@ -184,7 +181,13 @@ def main() -> None:
                 force_monthly=(args.mode == "monthly"),
                 notify=args.notify,
             )
-            scorecards.append(res["scorecard"])
+            ran_scorecards[m] = res["scorecard"]
+
+    # Always display BOTH US and NSE in scorecard.md so single-market crons never erase the other market
+    scorecards = [
+        ran_scorecards[m] if m in ran_scorecards else ledger.get_scorecard(get_market_config(m))
+        for m in ("US", "NSE")
+    ]
 
     md = format_scorecard_markdown(scorecards, datetime.now(timezone.utc).isoformat())
     out_p = Path(args.scorecard_out)
