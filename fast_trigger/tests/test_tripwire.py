@@ -158,3 +158,65 @@ def test_upstox_ltp_parsing_and_single_401_expiry_notice(tmp_path: Path, monkeyp
     assert r2["error"] == "UPSTOX_TOKEN_EXPIRED_401"
     assert len(notices) == 1
     assert "UPSTOX TOKEN EXPIRED" in notices[0]
+
+
+def test_contraction_without_atr_arms_and_broken_down_symbol_disarms(tmp_path: Path) -> None:
+    # Mimics real engine.py CONTRACTION setup where atr and breakout_level may be None
+    s_valid = SimpleNamespace(
+        symbol="DIS",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=133.0,
+        entry=None,
+        breakout_level=None,
+        resistance=134.0,
+        support=130.5,
+        stop=None,
+        atr=None,
+        composite_score=84.0,
+    )
+    # Already above pivot -> must NOT arm
+    s_already_above = SimpleNamespace(
+        symbol="OVER",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=135.0,
+        entry=None,
+        breakout_level=None,
+        resistance=134.0,
+        support=130.5,
+        stop=None,
+        atr=1.5,
+        composite_score=84.0,
+    )
+    # Second valid symbol that breaks down next hour
+    s_breaks_down = SimpleNamespace(
+        symbol="WEAK",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=99.0,
+        entry=None,
+        breakout_level=None,
+        resistance=100.0,
+        support=97.0,
+        stop=None,
+        atr=1.0,
+        composite_score=78.0,
+    )
+
+    n1 = save_armed_from_scan("US", [s_valid, s_already_above, s_breaks_down], "2026-12-28", data_dir=str(tmp_path))
+    assert n1 == 2  # DIS & WEAK armed; OVER skipped
+
+    from fast_trigger.armed import ArmedListStore
+    from fast_trigger.tripwire import get_armed_store_path
+    store = ArmedListStore(get_armed_store_path("US", str(tmp_path)))
+    armed1 = {c.symbol: c for c in store.load("2026-12-28")}
+    assert set(armed1.keys()) == {"DIS", "WEAK"}
+    assert armed1["DIS"].pivot == round(134.0 * 1.001, 4)  # +0.10% buffer applied
+    assert armed1["DIS"].atr > 0
+    first_ts = armed1["DIS"].time_armed_utc
+
+    # Next hour: WEAK broke down (no longer in CONTRACTION), DIS still coiled
+    n2 = save_armed_from_scan("US", [s_valid], "2026-12-28", data_dir=str(tmp_path))
+    assert n2 == 1
+    armed2 = {c.symbol: c for c in store.load("2026-12-28")}
+    assert set(armed2.keys()) == {"DIS"}  # WEAK cleanly disarmed!
+    assert armed2["DIS"].time_armed_utc == first_ts  # Preserved original arm timestamp
+

@@ -867,11 +867,11 @@ class SessionScheduler:
 
         # Feature-flagged Live Breakout Tripwire arming hook (default OFF; zero BAU impact)
         try:
-            if os.getenv("FAST_TRIGGER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+            from fast_trigger.tripwire import TripwireConfig, save_armed_from_scan
+            if TripwireConfig.from_env().enabled:
                 mkt_up = str(self.market_id or "").strip().upper()
                 if mkt_up in ("US", "NSE"):
                     from zoneinfo import ZoneInfo
-                    from fast_trigger.tripwire import save_armed_from_scan
                     tz_name = "America/New_York" if mkt_up == "US" else "Asia/Kolkata"
                     sess_dt = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
                     n_armed = save_armed_from_scan(mkt_up, setups, session_date=sess_dt)

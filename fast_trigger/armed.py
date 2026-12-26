@@ -64,7 +64,16 @@ def build_armed_candidates(
         if state_val in ("BUY", "SELL", "FAILED"):
             continue
 
-        pivot = getattr(s, "breakout_level", None) or getattr(s, "resistance", None)
+        raw_bo = getattr(s, "breakout_level", None)
+        raw_res = getattr(s, "resistance", None)
+        if raw_bo and float(raw_bo) > 0:
+            pivot = float(raw_bo)
+        elif raw_res and float(raw_res) > 0:
+            # Match engine.py breakout buffer (+0.10%) when using raw CONTRACTION resistance
+            pivot = round(float(raw_res) * 1.001, 4)
+        else:
+            pivot = None
+
         atr = getattr(s, "atr", None)
         curr_px = getattr(s, "current_price", None) or getattr(s, "entry", None)
         # Preserve exact structural stop from scanner (support * (1 - 0.0025) if stop unset on CONTRACTION)
@@ -74,15 +83,25 @@ def build_armed_candidates(
             if sup > 0:
                 stop = round(sup * 0.9975, 4)
 
-        if not pivot or pivot <= 0 or not atr or atr <= 0 or not stop or stop <= 0 or stop >= pivot:
+        if not pivot or pivot <= 0 or not stop or stop <= 0 or stop >= pivot:
+            continue
+
+        # Fallback ATR estimate if upstream setup omitted atr on CONTRACTION
+        if atr is None or float(atr) <= 0:
+            atr = max((pivot - float(stop)) * 0.5, pivot * 0.005)
+        else:
+            atr = float(atr)
+
+        # Only arm setups whose current price is still BELOW pivot (not already broken out)
+        if curr_px is not None and float(curr_px) >= pivot:
             continue
 
         dist_atr = None
-        if curr_px is not None and curr_px > 0:
-            dist_atr = round((float(pivot) - float(curr_px)) / float(atr), 4)
+        if curr_px is not None and float(curr_px) > 0:
+            dist_atr = round((pivot - float(curr_px)) / atr, 4)
 
         is_contraction = (state_val == "CONTRACTION")
-        is_near_pivot = (dist_atr is not None and 0.0 <= dist_atr <= max_atr_below_pivot)
+        is_near_pivot = (dist_atr is not None and 0.0 < dist_atr <= max_atr_below_pivot)
         if not (is_contraction or is_near_pivot):
             continue
 
@@ -113,13 +132,14 @@ class ArmedListStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def save(self, session_date: str, candidates: Sequence[ArmedCandidate]) -> None:
+    def save(self, session_date: str, candidates: Sequence[ArmedCandidate], replace_existing: bool = False) -> None:
         existing = self.load(session_date=session_date)
-        by_sym: Dict[str, ArmedCandidate] = {c.symbol: c for c in existing}
+        prev_by_sym: Dict[str, ArmedCandidate] = {c.symbol: c for c in existing}
+        by_sym: Dict[str, ArmedCandidate] = {} if replace_existing else dict(prev_by_sym)
         for c in candidates:
             # Preserve earliest time_armed_utc when symbol remains armed across hourly scans
-            if c.symbol in by_sym:
-                c.time_armed_utc = by_sym[c.symbol].time_armed_utc
+            if c.symbol in prev_by_sym:
+                c.time_armed_utc = prev_by_sym[c.symbol].time_armed_utc
             by_sym[c.symbol] = c
 
         payload = {

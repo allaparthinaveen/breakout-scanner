@@ -163,7 +163,8 @@ def save_armed_from_scan(
         market=mkt,
     )
     store = ArmedListStore(get_armed_store_path(mkt, data_dir))
-    store.save(session_date=session_date, candidates=cands)
+    # Replace active session list so broken-down setups are immediately disarmed
+    store.save(session_date=session_date, candidates=cands, replace_existing=True)
     return len(cands)
 
 

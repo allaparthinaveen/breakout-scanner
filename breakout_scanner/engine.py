@@ -766,6 +766,8 @@ class BreakoutEngine:
 
         # Update trailing VDU / RVOL / Coil Decay for current state display
         if self.setup.state == State.CONTRACTION and not df.empty:
+            if self.setup.atr is None and 'ATR' in df and is_finite_num(df['ATR'].iloc[-1]):
+                self.setup.atr = float(df['ATR'].iloc[-1])
             b_vol = df['BaseAvgVol'].iloc[-1] if ('BaseAvgVol' in df and is_finite_num(df['BaseAvgVol'].iloc[-1]) and df['BaseAvgVol'].iloc[-1] > 0) else df.get('AvgVolume', pd.Series()).iloc[-1]
             if is_finite_num(b_vol) and b_vol > 0 and 'TightAvgVol' in df and is_finite_num(df['TightAvgVol'].iloc[-1]):
                 current_vdu = float(df['TightAvgVol'].iloc[-1] / b_vol)
