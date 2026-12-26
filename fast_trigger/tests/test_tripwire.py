@@ -152,8 +152,13 @@ def test_upstox_ltp_parsing_and_single_401_expiry_notice(tmp_path: Path, monkeyp
     cfg = TripwireConfig(enabled=True, telegram_enabled=True, data_dir=str(tmp_path))
     mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (notices.append(m), True)[1], env_path=str(env_file))
 
-    r1 = mon.poll_market_once("NSE")
-    r2 = mon.poll_market_once("NSE")
+    from datetime import datetime, timezone
+    test_now = datetime(2026, 12, 24, 6, 0, tzinfo=timezone.utc)  # 11:30 IST on 2026-12-24
+    r1 = mon.poll_market_once("NSE", now_utc=test_now)
+    r2 = mon.poll_market_once("NSE", now_utc=test_now)
+    # Stale next-day poll must ignore prior-day armed file safely
+    r_next_day = mon.poll_market_once("NSE", now_utc=datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc))
+    assert r_next_day["armed"] == 0
     assert r1["error"] == "UPSTOX_TOKEN_EXPIRED_401"
     assert r2["error"] == "UPSTOX_TOKEN_EXPIRED_401"
     assert len(notices) == 1

@@ -501,10 +501,14 @@ class LiveTripwireMonitor:
         return fired_now
 
     def poll_market_once(self, market: str, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
-        """Loads armed list for `market`, fetches 1 batch live quote, evaluates tripwires."""
+        """Loads today's session armed list for `market`, fetches 1 batch live quote, evaluates tripwires."""
+        from zoneinfo import ZoneInfo
         mkt = market.strip().upper()
+        now_ref = now_utc or datetime.now(timezone.utc)
+        tz_name = "America/New_York" if mkt == "US" else ("Asia/Kolkata" if mkt == "NSE" else "UTC")
+        today_local = now_ref.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
         store = ArmedListStore(get_armed_store_path(mkt, str(self.data_dir)))
-        armed = store.load()
+        armed = store.load(session_date=today_local)
         if not armed:
             return {"market": mkt, "armed": 0, "quoted": 0, "fired": 0, "error": None}
 

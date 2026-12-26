@@ -553,7 +553,7 @@ class CloudDaemonRunner:
                                     continue
                                 tw_monitor.poll_market_once(mkt, now_utc=now_dt.to_pydatetime())
                         except Exception as tw_exc:
-                            self.logger.debug(f"[TRIPWIRE] Poll tick error: {tw_exc}")
+                            self.logger.warning(f"⚠️ [TRIPWIRE] Poll tick error: {tw_exc}")
                         time.sleep(tw_cfg.poll_interval_sec)
 
                 import threading
