@@ -428,7 +428,7 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
         f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
         f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
         f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
-        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Score:</b> {ev.score:.0f}",
+        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Calibrated Score:</b> {ev.score:.0f}/100",
     ]
     if vol_vwap_parts:
         lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")

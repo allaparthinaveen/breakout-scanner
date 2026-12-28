@@ -243,6 +243,8 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
         htf_4h_confirmed=True,
         sector_name="NSE Market",
         sector_rs_pct=6.2,
+        vdu_ratio=0.92,
+        failed_breakouts_in_base=2,
     )
     bhel = SimpleNamespace(
         symbol="BHEL.NS",
@@ -303,5 +305,27 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
     assert "Day Vol" in sent[0]
     assert "Above VWAP" in sent[0]
     assert "Multi-TF (1D+4H)" in sent[0]
+
+
+def test_calibrated_score_monotonic_rejects_hair_trigger_and_dead_vol() -> None:
+    from fast_trigger.armed import compute_calibrated_tripwire_score
+
+    # Old scorer gave A+ (90+) to hair-trigger <=1.2% stop + dead VDU <=0.70 + 0 pierces -> calibrated MUST score LOW!
+    inverted_trap = SimpleNamespace(
+        htf_confirmed=False, htf_trend=0, htf_4h_confirmed=False,
+        sector_rs_pct=-2.0, rs_trend="↘", vdu_ratio=0.55, failed_breakouts_in_base=0,
+    )
+    trap_score = compute_calibrated_tripwire_score(inverted_trap, pivot=100.0, stop=99.1)  # 0.9% hair-trigger stop
+    assert trap_score < 20.0
+
+    # Proven top OOS setup: 1D Bull + Positive RS + 2.5% Stop Room + Active Vol + 2 Pierces -> 100!
+    strong_setup = SimpleNamespace(
+        htf_confirmed=True, htf_trend=1, htf_4h_confirmed=True,
+        sector_rs_pct=4.5, rs_trend="↗", vdu_ratio=0.95, failed_breakouts_in_base=2,
+    )
+    strong_score = compute_calibrated_tripwire_score(strong_setup, pivot=100.0, stop=97.5)  # 2.5% stop room
+    assert strong_score >= 85.0
+    assert strong_score > trap_score
+
 
 
