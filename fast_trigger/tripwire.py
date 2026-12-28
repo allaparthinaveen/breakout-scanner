@@ -39,8 +39,17 @@ from .armed import ArmedCandidate, ArmedListStore, build_armed_candidates
 logger = logging.getLogger("fast_trigger.tripwire")
 
 ALPACA_LATEST_TRADES_URL = "https://data.alpaca.markets/v2/stocks/trades/latest"
+ALPACA_SNAPSHOTS_URL = "https://data.alpaca.markets/v2/stocks/snapshots"
 UPSTOX_NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 UPSTOX_LTP_URL = "https://api.upstox.com/v2/market-quote/ltp"
+UPSTOX_QUOTES_URL = "https://api.upstox.com/v2/market-quote/quotes"
+
+
+@dataclass
+class LiveQuote:
+    price: float
+    volume: Optional[float] = None
+    vwap: Optional[float] = None
 
 
 @dataclass
@@ -49,8 +58,9 @@ class TripwireConfig:
     telegram_enabled: bool = False
     poll_interval_sec: int = 30
     confirm_ticks: int = 2
+    min_extension_pct: float = 0.15       # Filters ₹0.01 / +0.01% micro-kisses
     max_extension_pct: float = 1.5
-    min_score_to_alert: float = 0.0
+    min_score_to_alert: float = 70.0      # Filters low-score (<70) noise
     alpaca_feed: str = "iex"
     data_dir: str = "data/fast_trigger"
 
@@ -74,8 +84,9 @@ class TripwireConfig:
 
         poll_s = max(15, min(300, int(_get("FAST_TRIGGER_POLL_SEC", "30") or "30")))
         ticks = max(1, min(5, int(_get("FAST_TRIGGER_CONFIRM_TICKS", "2") or "2")))
+        min_ext = max(0.0, float(_get("FAST_TRIGGER_MIN_EXT_PCT", "0.15") or "0.15"))
         max_ext = float(_get("FAST_TRIGGER_MAX_EXT_PCT", "1.5") or "1.5")
-        min_sc = float(_get("FAST_TRIGGER_MIN_SCORE", "0") or "0")
+        min_sc = float(_get("FAST_TRIGGER_MIN_SCORE", "70") or "70")
         feed = _get("FAST_TRIGGER_ALPACA_FEED", "iex").lower()
         if feed not in ("iex", "sip", "delayed_sip"):
             feed = "iex"
@@ -85,6 +96,7 @@ class TripwireConfig:
             telegram_enabled=_bool("FAST_TRIGGER_TELEGRAM_ENABLED", False),
             poll_interval_sec=poll_s,
             confirm_ticks=ticks,
+            min_extension_pct=min_ext,
             max_extension_pct=max_ext,
             min_score_to_alert=min_sc,
             alpaca_feed=feed,
@@ -110,6 +122,9 @@ class TripwireEvent:
     confirm_ticks: int
     time_armed_utc: str
     triggered_at_utc: str
+    day_volume: Optional[float] = None
+    vwap: Optional[float] = None
+    context_summary: str = ""
 
 
 def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -> str:
@@ -240,14 +255,14 @@ class UpstoxInstrumentResolver:
         return resolved
 
 
-def fetch_alpaca_live_prices(
+def fetch_alpaca_live_quotes(
     symbols: Sequence[str],
     feed: str = "iex",
     env_path: Optional[str] = None,
-) -> Tuple[Dict[str, float], Optional[str]]:
+) -> Tuple[Dict[str, LiveQuote], Optional[str]]:
     """
-    Single batch HTTP call to Alpaca `/v2/stocks/trades/latest` for US armed symbols.
-    Returns (prices_dict, error_code_or_none).
+    Single batch HTTP call to Alpaca `/v2/stocks/snapshots` for US armed symbols.
+    Returns live trade price + cumulative day volume + live session VWAP.
     """
     if not symbols:
         return {}, None
@@ -259,35 +274,50 @@ def fetch_alpaca_live_prices(
     headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
     params = {"symbols": ",".join(symbols), "feed": feed}
     try:
-        resp = requests.get(ALPACA_LATEST_TRADES_URL, headers=headers, params=params, timeout=10)
+        resp = requests.get(ALPACA_SNAPSHOTS_URL, headers=headers, params=params, timeout=10)
         if resp.status_code == 401:
             return {}, "ALPACA_401"
         if resp.status_code == 429:
             return {}, "ALPACA_429"
         resp.raise_for_status()
-        trades = resp.json().get("trades") or {}
-        out: Dict[str, float] = {}
+        snaps = resp.json() or {}
+        out: Dict[str, LiveQuote] = {}
         for sym in symbols:
-            tr = trades.get(sym)
-            if isinstance(tr, dict) and tr.get("p") is not None:
-                px = float(tr["p"])
-                if px > 0:
-                    out[sym] = px
+            snap = snaps.get(sym)
+            if not isinstance(snap, dict):
+                continue
+            lt = snap.get("latestTrade") or {}
+            db = snap.get("dailyBar") or {}
+            px = lt.get("p") if lt.get("p") is not None else db.get("c")
+            if px is None or float(px) <= 0:
+                continue
+            vol = float(db["v"]) if db.get("v") is not None and float(db["v"]) >= 0 else None
+            vwap = float(db["vw"]) if db.get("vw") is not None and float(db["vw"]) > 0 else None
+            out[sym] = LiveQuote(price=float(px), volume=vol, vwap=vwap)
         return out, None
     except Exception as exc:
         return {}, f"ALPACA_ERR:{type(exc).__name__}"
 
 
-def fetch_upstox_live_prices(
+def fetch_alpaca_live_prices(
+    symbols: Sequence[str],
+    feed: str = "iex",
+    env_path: Optional[str] = None,
+) -> Tuple[Dict[str, float], Optional[str]]:
+    quotes, err = fetch_alpaca_live_quotes(symbols, feed=feed, env_path=env_path)
+    return {s: q.price for s, q in quotes.items()}, err
+
+
+def fetch_upstox_live_quotes(
     symbols: Sequence[str],
     resolver: UpstoxInstrumentResolver,
     env_path: Optional[str] = None,
-) -> Tuple[Dict[str, float], Optional[str]]:
+) -> Tuple[Dict[str, LiveQuote], Optional[str]]:
     """
-    Single batch HTTP call to Upstox `/v2/market-quote/ltp` for NSE armed symbols.
+    Single batch HTTP call to Upstox `/v2/market-quote/quotes` for NSE armed symbols.
+    Returns real-time exchange LTP + live day volume + live VWAP (`average_price`).
     Dynamically re-reads `UPSTOX_ACCESS_TOKEN` / `OPTIONS_NSE_UPSTOX_ACCESS_TOKEN`
     from `.env` so daily token updates require ZERO daemon restart.
-    Returns (prices_dict, error_code_or_none).
     """
     if not symbols:
         return {}, None
@@ -302,7 +332,7 @@ def fetch_upstox_live_prices(
     keys_csv = ",".join(sym_to_key.values())
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
-        resp = requests.get(UPSTOX_LTP_URL, headers=headers, params={"instrument_key": keys_csv}, timeout=10)
+        resp = requests.get(UPSTOX_QUOTES_URL, headers=headers, params={"instrument_key": keys_csv}, timeout=10)
         if resp.status_code == 401:
             return {}, "UPSTOX_TOKEN_EXPIRED_401"
         if resp.status_code == 429:
@@ -310,49 +340,102 @@ def fetch_upstox_live_prices(
         resp.raise_for_status()
         data = resp.json().get("data") or {}
 
-        # Upstox keys response entries either as "NSE_EQ:RELIANCE" or include "instrument_token": "NSE_EQ|INE..."
-        token_to_px: Dict[str, float] = {}
-        tsym_to_px: Dict[str, float] = {}
+        token_to_q: Dict[str, LiveQuote] = {}
+        tsym_to_q: Dict[str, LiveQuote] = {}
         for k, v in data.items():
             if not isinstance(v, dict):
                 continue
             ltp = v.get("last_price")
-            if ltp is None:
+            if ltp is None or float(ltp) <= 0:
                 continue
-            px = float(ltp)
-            if px <= 0:
-                continue
+            vol_raw = v.get("volume")
+            vol = float(vol_raw) if (vol_raw is not None and float(vol_raw) >= 0) else None
+            avg_raw = v.get("average_price")
+            vwap = float(avg_raw) if (avg_raw is not None and float(avg_raw) > 0) else None
+            lq = LiveQuote(price=float(ltp), volume=vol, vwap=vwap)
+
             inst_tok = v.get("instrument_token")
             if inst_tok:
-                token_to_px[str(inst_tok)] = px
+                token_to_q[str(inst_tok)] = lq
             if ":" in str(k):
-                tsym_to_px[str(k).split(":", 1)[1].upper()] = px
+                tsym_to_q[str(k).split(":", 1)[1].upper()] = lq
 
-        out: Dict[str, float] = {}
+        out: Dict[str, LiveQuote] = {}
         for sym, inst_key in sym_to_key.items():
             base = sym.upper().replace(".NS", "").replace(".BO", "").strip()
-            if inst_key in token_to_px:
-                out[sym] = token_to_px[inst_key]
-            elif base in tsym_to_px:
-                out[sym] = tsym_to_px[base]
+            if inst_key in token_to_q:
+                out[sym] = token_to_q[inst_key]
+            elif base in tsym_to_q:
+                out[sym] = tsym_to_q[base]
         return out, None
     except Exception as exc:
         return {}, f"UPSTOX_ERR:{type(exc).__name__}"
 
 
+def fetch_upstox_live_prices(
+    symbols: Sequence[str],
+    resolver: UpstoxInstrumentResolver,
+    env_path: Optional[str] = None,
+) -> Tuple[Dict[str, float], Optional[str]]:
+    quotes, err = fetch_upstox_live_quotes(symbols, resolver=resolver, env_path=env_path)
+    return {s: q.price for s, q in quotes.items()}, err
+
+
+def _format_volume_short(vol: Optional[float]) -> str:
+    if vol is None or vol <= 0:
+        return "N/A"
+    if vol >= 1_000_000:
+        return f"{vol / 1_000_000:.2f}M"
+    if vol >= 1_000:
+        return f"{vol / 1_000:.1f}K"
+    return f"{int(vol)}"
+
+
+def _format_event_timestamps(triggered_at_utc: str, market: str) -> str:
+    from zoneinfo import ZoneInfo
+    try:
+        dt = datetime.fromisoformat(triggered_at_utc.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        sgt = dt.astimezone(ZoneInfo("Asia/Singapore")).strftime("%I:%M %p SGT")
+        if market == "NSE":
+            loc = dt.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d/%m/%Y %I:%M %p IST")
+        else:
+            loc = dt.astimezone(ZoneInfo("America/New_York")).strftime("%d/%m/%Y %I:%M %p EST")
+        return f"{loc} | {sgt}"
+    except Exception:
+        return triggered_at_utc
+
+
 def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
     cur = "₹" if ev.market == "NSE" else "$"
-    return (
-        f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})\n"
-        f"<i>Armed 1H VCP Pivot Crossed Live · {ev.provider}</i>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)\n"
-        f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>\n"
-        f"• <b>Structural Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)\n"
-        f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>\n"
-        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Score:</b> {ev.score:.0f}\n"
-        f"<i>⚠️ Early live watch alert — verify chart & volume before entry (paper / manual review).</i>"
-    )
+    ts_line = _format_event_timestamps(ev.triggered_at_utc, ev.market)
+
+    vol_vwap_parts: List[str] = []
+    if ev.day_volume is not None and ev.day_volume > 0:
+        vol_vwap_parts.append(f"Day Vol <code>{_format_volume_short(ev.day_volume)}</code>")
+    if ev.vwap is not None and ev.vwap > 0:
+        if ev.live_price >= ev.vwap:
+            vol_vwap_parts.append(f"Above VWAP <code>{cur}{ev.vwap:.2f}</code> ✅")
+        else:
+            vol_vwap_parts.append(f"Below VWAP <code>{cur}{ev.vwap:.2f}</code> ⚠️")
+
+    lines = [
+        f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})",
+        f"<i>{ts_line} · {ev.provider}</i>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)",
+        f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
+        f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
+        f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
+        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Score:</b> {ev.score:.0f}",
+    ]
+    if vol_vwap_parts:
+        lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")
+    if ev.context_summary:
+        lines.append(f"• <b>Context:</b> {ev.context_summary}")
+    lines.append("<i>⚠️ Early live watch alert — verify chart & volume before entry (paper / manual review).</i>")
+    return "\n".join(lines)
 
 
 def dispatch_tripwire_telegram(message: str, env_path: Optional[str] = None) -> bool:
@@ -439,11 +522,11 @@ class LiveTripwireMonitor:
         self,
         market: str,
         armed: Sequence[ArmedCandidate],
-        prices: Dict[str, float],
+        prices: Dict[str, Any],
         provider_label: str,
         now_utc: Optional[datetime] = None,
     ) -> List[TripwireEvent]:
-        """Pure state-machine evaluation of live prices against armed pivots."""
+        """Pure state-machine evaluation of live prices/quotes against armed pivots."""
         mkt = market.strip().upper()
         now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
         fired_now: List[TripwireEvent] = []
@@ -454,14 +537,24 @@ class LiveTripwireMonitor:
                 continue
             if cand.score < self.cfg.min_score_to_alert:
                 continue
-            px = prices.get(cand.symbol)
-            if px is None or px <= 0:
+            raw_q = prices.get(cand.symbol)
+            if isinstance(raw_q, LiveQuote):
+                px = raw_q.price
+                day_vol = raw_q.volume
+                vwap = raw_q.vwap
+            elif raw_q is not None:
+                px = float(raw_q)
+                day_vol = None
+                vwap = None
+            else:
+                continue
+            if px <= 0:
                 continue
 
-            if px > cand.pivot:
-                ext_pct = ((px - cand.pivot) / cand.pivot) * 100.0
+            ext_pct = ((px - cand.pivot) / cand.pivot) * 100.0
+            if ext_pct >= self.cfg.min_extension_pct:
                 if ext_pct > self.cfg.max_extension_pct:
-                    # Already ran too far (gap/late chase) — do not alert & mark skipped for session
+                    # Already ran too far (gap/late chase) — do not alert
                     self._tick_counts[key] = 0
                     continue
 
@@ -487,6 +580,9 @@ class LiveTripwireMonitor:
                         confirm_ticks=cnt,
                         time_armed_utc=cand.time_armed_utc,
                         triggered_at_utc=now_iso,
+                        day_volume=day_vol,
+                        vwap=round(vwap, 4) if vwap is not None else None,
+                        context_summary=getattr(cand, "context_summary", "") or "",
                     )
                     self._fired_keys.add(key)
                     self._append_event(ev)
@@ -495,7 +591,7 @@ class LiveTripwireMonitor:
                     if self.cfg.telegram_enabled:
                         self.telegram_sender(format_tripwire_telegram_html(ev))
             else:
-                # Price dipped back below pivot -> reset anti-wick streak
+                # Below pivot or below min push cushion -> reset anti-wick streak
                 self._tick_counts[key] = 0
 
         return fired_now
@@ -514,10 +610,10 @@ class LiveTripwireMonitor:
 
         syms = [c.symbol for c in armed]
         if mkt == "US":
-            prices, err = fetch_alpaca_live_prices(syms, feed=self.cfg.alpaca_feed, env_path=self.env_path)
+            quotes, err = fetch_alpaca_live_quotes(syms, feed=self.cfg.alpaca_feed, env_path=self.env_path)
             provider = f"Alpaca Live ({self.cfg.alpaca_feed.upper()})"
         elif mkt == "NSE":
-            prices, err = fetch_upstox_live_prices(syms, resolver=self.resolver, env_path=self.env_path)
+            quotes, err = fetch_upstox_live_quotes(syms, resolver=self.resolver, env_path=self.env_path)
             provider = "Upstox Live NSE"
             if err == "UPSTOX_TOKEN_EXPIRED_401":
                 sess_key = (mkt, armed[0].session_date)
@@ -533,17 +629,17 @@ class LiveTripwireMonitor:
         else:
             return {"market": mkt, "armed": len(armed), "quoted": 0, "fired": 0, "error": "UNSUPPORTED_MARKET"}
 
-        if err and not prices:
+        if err and not quotes:
             logger.warning(f"[tripwire] [{mkt}] Live quote fetch error: {err}")
             return {"market": mkt, "armed": len(armed), "quoted": 0, "fired": 0, "error": err}
 
-        events = self.evaluate_prices(mkt, armed, prices, provider_label=provider, now_utc=now_utc)
+        events = self.evaluate_prices(mkt, armed, quotes, provider_label=provider, now_utc=now_ref)
         if events:
             logger.info(f"[tripwire] [{mkt}] ⚡ Fired {len(events)} live breakout tripwire(s): {[e.symbol for e in events]}")
         return {
             "market": mkt,
             "armed": len(armed),
-            "quoted": len(prices),
+            "quoted": len(quotes),
             "fired": len(events),
             "symbols_fired": [e.symbol for e in events],
             "error": err,

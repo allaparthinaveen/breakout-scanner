@@ -28,6 +28,7 @@ class ArmedCandidate:
     direction: int = 1
     state_at_arm: str = "CONTRACTION"
     distance_atr: Optional[float] = None
+    context_summary: str = ""
 
 
 def build_armed_candidates(
@@ -76,21 +77,47 @@ def build_armed_candidates(
 
         atr = getattr(s, "atr", None)
         curr_px = getattr(s, "current_price", None) or getattr(s, "entry", None)
-        # Preserve exact structural stop from scanner (support * (1 - 0.0025) if stop unset on CONTRACTION)
-        stop = getattr(s, "stop", None)
-        if (stop is None or stop <= 0) and getattr(s, "support", None):
-            sup = float(getattr(s, "support"))
-            if sup > 0:
-                stop = round(sup * 0.9975, 4)
 
-        if not pivot or pivot <= 0 or not stop or stop <= 0 or stop >= pivot:
+        if not pivot or pivot <= 0:
             continue
 
         # Fallback ATR estimate if upstream setup omitted atr on CONTRACTION
+        sup_raw = getattr(s, "support", None)
+        sup_val = float(sup_raw) if (sup_raw is not None and float(sup_raw) > 0) else None
         if atr is None or float(atr) <= 0:
-            atr = max((pivot - float(stop)) * 0.5, pivot * 0.005)
+            if sup_val is not None and sup_val < pivot:
+                atr = max((pivot - sup_val) * 0.5, pivot * 0.005)
+            else:
+                atr = pivot * 0.01
         else:
             atr = float(atr)
+
+        # Match engine.py lines 532-544 stop geometry 1:1:
+        # raw_stop = max(structure_stop, pivot - 1.5 * ATR), clamped by min_stop_pct (0.75%) & max_stop_pct
+        stop = getattr(s, "stop", None)
+        if stop is None or float(stop) <= 0:
+            if sup_val is not None:
+                structure_stop = sup_val * (1.0 - 0.0025)
+                atr_stop = pivot - (1.50 * atr)
+                raw_stop = max(structure_stop, atr_stop)
+                min_risk_stop = pivot * (1.0 - 0.0075)
+                stop = round(min(raw_stop, min_risk_stop), 4)
+        else:
+            stop = float(stop)
+
+        if not stop or stop <= 0 or stop >= pivot:
+            continue
+
+        # Enforce profile max_stop_pct cap (NSE 4.5% / US 5.0%) so deep bases never emit absurd stops
+        max_stop_pct = 4.5 if mkt == "NSE" else 5.0
+        risk_pct = (pivot - stop) / pivot * 100.0
+        if risk_pct > max_stop_pct:
+            # Tighten to ATR stop if within cap, else skip overly wide base
+            atr_tight = round(min(pivot - 1.50 * atr, pivot * (1.0 - 0.0075)), 4)
+            if atr_tight > 0 and ((pivot - atr_tight) / pivot * 100.0) <= max_stop_pct:
+                stop = atr_tight
+            else:
+                continue
 
         # Only arm setups whose current price is still BELOW pivot (not already broken out)
         if curr_px is not None and float(curr_px) >= pivot:
@@ -105,6 +132,26 @@ def build_armed_candidates(
         if not (is_contraction or is_near_pivot):
             continue
 
+        # Build compact Multi-TF + Sector context string for Telegram card
+        ctx_parts: List[str] = []
+        htf_1d = bool(getattr(s, "htf_confirmed", False))
+        htf_4h = bool(getattr(s, "htf_4h_confirmed", False))
+        if htf_1d and htf_4h:
+            ctx_parts.append("⭐⭐ Multi-TF (1D+4H)")
+        elif htf_1d:
+            ctx_parts.append("⭐ 1D Aligned")
+        elif htf_4h:
+            ctx_parts.append("⭐ 4H Aligned")
+        sec_name = getattr(s, "sector_name", None)
+        sec_rs = getattr(s, "sector_rs_pct", None)
+        if sec_name:
+            if sec_rs is not None:
+                arrow = "↗" if float(sec_rs) >= 0 else "↘"
+                ctx_parts.append(f"{sec_name} ({float(sec_rs):+.1f}% {arrow})")
+            else:
+                ctx_parts.append(str(sec_name))
+        context_summary = " · ".join(ctx_parts)
+
         score = float(getattr(s, "composite_score", 0) or 0.0)
         armed.append(
             ArmedCandidate(
@@ -118,6 +165,7 @@ def build_armed_candidates(
                 direction=1,
                 state_at_arm=state_val or "CONTRACTION",
                 distance_atr=dist_atr,
+                context_summary=context_summary,
             )
         )
         seen.add(sym)

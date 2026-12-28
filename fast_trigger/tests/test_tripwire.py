@@ -70,8 +70,8 @@ def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
     assert mon.evaluate_prices("US", [cand], {"DIS": 133.90}, "Alpaca Live (IEX)") == []
     assert len(sent_msgs) == 0
 
-    # Tick 3 above pivot -> streak = 1
-    assert mon.evaluate_prices("US", [cand], {"DIS": 134.15}, "Alpaca Live (IEX)") == []
+    # Tick 3 above pivot (+0.19% >= 0.15% min push) -> streak = 1
+    assert mon.evaluate_prices("US", [cand], {"DIS": 134.25}, "Alpaca Live (IEX)") == []
 
     # Tick 4 still above pivot -> streak = 2 -> FIRES once + sends Telegram + logs JSONL!
     evs = mon.evaluate_prices("US", [cand], {"DIS": 134.35}, "Alpaca Live (IEX)")
@@ -224,4 +224,84 @@ def test_contraction_without_atr_arms_and_broken_down_symbol_disarms(tmp_path: P
     armed2 = {c.symbol: c for c in store.load("2026-12-28")}
     assert set(armed2.keys()) == {"DIS"}  # WEAK cleanly disarmed!
     assert armed2["DIS"].time_armed_utc == first_ts  # Preserved original arm timestamp
+
+
+def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path: Path) -> None:
+    """Reproduces Dec 28 PHOENIXLTD.NS (-7.1% stop bug), BHEL (score 54), and IOC (+0.01% kiss)."""
+    phoenix = SimpleNamespace(
+        symbol="PHOENIXLTD.NS",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=2318.0,
+        entry=None,
+        breakout_level=None,
+        resistance=2322.60,
+        support=2165.80,   # Deep -6.8% base low -> MUST tighten via 1.5*ATR!
+        stop=None,
+        atr=10.65,
+        composite_score=85.0,
+        htf_confirmed=True,
+        htf_4h_confirmed=True,
+        sector_name="NSE Market",
+        sector_rs_pct=6.2,
+    )
+    bhel = SimpleNamespace(
+        symbol="BHEL.NS",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=452.0,
+        entry=None,
+        breakout_level=None,
+        resistance=454.05,
+        support=438.85,
+        stop=None,
+        atr=4.5,
+        composite_score=54.0,  # Below 70 score floor -> must be blocked!
+    )
+    ioc = SimpleNamespace(
+        symbol="IOC.NS",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=146.20,
+        entry=None,
+        breakout_level=None,
+        resistance=146.77,
+        support=142.80,
+        stop=None,
+        atr=1.2,
+        composite_score=74.0,
+    )
+
+    armed = build_armed_candidates([phoenix, bhel, ioc], "2026-12-28", market="NSE")
+    by_sym = {c.symbol: c for c in armed}
+    assert "PHOENIXLTD.NS" in by_sym
+    # Stop MUST be ATR-tightened (~₹2307-2309, <1.5% risk), NOT raw -7.1% (₹2160)!
+    ph = by_sym["PHOENIXLTD.NS"]
+    risk_pct = (ph.pivot - ph.structural_stop) / ph.pivot * 100.0
+    assert 0.70 <= risk_pct <= 1.50
+    assert "Multi-TF (1D+4H)" in ph.context_summary
+
+    from fast_trigger.tripwire import LiveQuote
+    sent = []
+    cfg = TripwireConfig(
+        enabled=True, telegram_enabled=True, confirm_ticks=1,
+        min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
+        data_dir=str(tmp_path),
+    )
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+    evs = mon.evaluate_prices(
+        "NSE",
+        armed,
+        {
+            "PHOENIXLTD.NS": LiveQuote(price=ph.pivot * 1.0020, volume=1_420_000, vwap=2318.40),
+            "BHEL.NS": LiveQuote(price=by_sym["BHEL.NS"].pivot * 1.0030, volume=500_000, vwap=451.0),
+            "IOC.NS": LiveQuote(price=by_sym["IOC.NS"].pivot * 1.0001, volume=200_000, vwap=146.5),  # +0.01% kiss!
+        },
+        provider_label="Upstox Live NSE",
+    )
+    # ONLY PHOENIXLTD.NS should fire (BHEL blocked by score<70, IOC blocked by +0.01% < 0.15% push!)
+    assert [e.symbol for e in evs] == ["PHOENIXLTD.NS"]
+    assert len(sent) == 1
+    assert "IST | " in sent[0]
+    assert "Day Vol" in sent[0]
+    assert "Above VWAP" in sent[0]
+    assert "Multi-TF (1D+4H)" in sent[0]
+
 
