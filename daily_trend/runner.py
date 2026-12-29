@@ -24,7 +24,7 @@ from .data import fetch_daily_universe
 from .formatter import format_daily_eod_digest_html, format_scorecard_markdown
 from .momentum_engine import MonthlyBasketPlan, compute_monthly_basket
 from .paper_ledger import DailyTrendPaperLedger
-from .swing_engine import scan_eod_swing_candidates
+from .swing_engine import build_daily_pivot_armed_candidates, scan_eod_swing_candidates
 
 _env = find_dotenv(usecwd=True)
 if _env:
@@ -109,6 +109,15 @@ def run_market_eod(
     if paper_mode:
         queued = ledger.queue_eod_signals(candidates[: cfg.max_active_trades], cfg)
         logger.info(f"[{cfg.market}] Swing candidates={len(candidates)} | Newly queued for next Open={len(queued)}")
+
+    # 3b. Arm coiled Daily 55-Day High leaders for live intraday Alpaca/Upstox tripwire alerts
+    try:
+        from fast_trigger.tripwire import save_daily_armed_candidates
+        _, daily_armed = build_daily_pivot_armed_candidates(frames, cfg, lookback=55, max_below_pivot_pct=5.0, min_rs60_pct=0.0)
+        n_daily_armed = save_daily_armed_candidates(cfg.market, daily_armed, as_of_date=regime.get("as_of_date") or str(datetime.now(timezone.utc).date()))
+        logger.info(f"[{cfg.market}] 🎯 Armed {n_daily_armed} Daily 55D High breakout tripwire(s) for next session.")
+    except Exception as _arm_err:
+        logger.warning(f"[{cfg.market}] Daily 55D tripwire arming skipped: {_arm_err}")
 
     # 4. Evaluate Monthly Core (`S5`) when rebalance is due (or forced)
     as_of = regime.get("as_of_date") or str(datetime.now(timezone.utc).date())

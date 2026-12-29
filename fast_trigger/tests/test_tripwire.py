@@ -328,4 +328,65 @@ def test_calibrated_score_monotonic_rejects_hair_trigger_and_dead_vol() -> None:
     assert strong_score > trap_score
 
 
+def test_daily_55d_pivot_arming_and_gold_banner_live_trigger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    import pandas as pd
+    from datetime import datetime, timezone
+    from daily_trend.config import get_market_config
+    from daily_trend.swing_engine import build_daily_pivot_armed_candidates
+    from fast_trigger.tripwire import LiveQuote, load_fresh_daily_armed, save_daily_armed_candidates
+
+    dates = pd.bdate_range("2025-06-01", periods=250)
+    bench = pd.DataFrame({
+        "Open": np.linspace(20000, 25000, 250),
+        "High": np.linspace(20100, 25100, 250),
+        "Low": np.linspace(19900, 24900, 250),
+        "Close": np.linspace(20000, 25000, 250),
+        "Volume": np.full(250, 1e8),
+    }, index=dates)
+    # Coiled leader sitting 1.5% below its 55-day High (3100)
+    closes = np.linspace(2000, 3050, 250)
+    highs = closes * 1.005
+    highs[-10] = 3100.0  # 55-day high pivot = 3100.0; latest close = 3050 (1.6% below pivot)
+    leader = pd.DataFrame({
+        "Open": closes * 0.998,
+        "High": highs,
+        "Low": closes * 0.99,
+        "Close": closes,
+        "Volume": np.full(250, 500_000.0),
+    }, index=dates)
+
+    cfg = get_market_config("NSE")
+    reg, armed_dicts = build_daily_pivot_armed_candidates({"^NSEI": bench, "GLENMARK.NS": leader}, cfg)
+    assert reg["swing_regime_bull"] is True
+    assert len(armed_dicts) == 1
+    assert armed_dicts[0]["symbol"] == "GLENMARK.NS"
+    assert armed_dicts[0]["pivot"] == 3100.0
+
+    as_of = str(dates[-1].date())
+    next_day = str((dates[-1] + pd.offsets.BDay(1)).date())
+    assert save_daily_armed_candidates("NSE", armed_dicts, as_of_date=as_of, data_dir=str(tmp_path)) == 1
+    loaded = load_fresh_daily_armed("NSE", today_local=next_day, data_dir=str(tmp_path))
+    assert len(loaded) == 1
+    assert loaded[0].source_timeframe == "DAILY_55D"
+    # Too stale (> 5 days) -> ignored
+    assert load_fresh_daily_armed("NSE", today_local="2027-06-01", data_dir=str(tmp_path)) == []
+
+    # Verify gold banner fires on live cross > 3100 + 0.15%
+    sent = []
+    tw_cfg = TripwireConfig(enabled=True, telegram_enabled=True, confirm_ticks=1, min_extension_pct=0.15, data_dir=str(tmp_path))
+    mon = LiveTripwireMonitor(cfg=tw_cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+    monkeypatch.setattr(
+        "fast_trigger.tripwire.fetch_upstox_live_quotes",
+        lambda syms, resolver, env_path=None: ({"GLENMARK.NS": LiveQuote(price=3110.0, volume=1_100_000, vwap=3095.0)}, None),
+    )
+    dt_next = datetime.strptime(next_day, "%Y-%m-%d").replace(hour=6, tzinfo=timezone.utc)
+    res = mon.poll_market_once("NSE", now_utc=dt_next)
+    assert res["fired"] == 1
+    assert len(sent) == 1
+    assert "DAILY 55D LIVE BREAKOUT — GLENMARK.NS" in sent[0]
+    assert "Uncapped 20-Day Low Trail" in sent[0]
+
+
+
 

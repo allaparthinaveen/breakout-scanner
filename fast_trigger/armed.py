@@ -29,6 +29,7 @@ class ArmedCandidate:
     state_at_arm: str = "CONTRACTION"
     distance_atr: Optional[float] = None
     context_summary: str = ""
+    source_timeframe: str = "1H_VCP"   # "1H_VCP" or "DAILY_55D"
 
 
 def compute_calibrated_tripwire_score(setup: Any, pivot: float, stop: float) -> float:

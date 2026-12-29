@@ -125,6 +125,7 @@ class TripwireEvent:
     day_volume: Optional[float] = None
     vwap: Optional[float] = None
     context_summary: str = ""
+    source_timeframe: str = "1H_VCP"   # "1H_VCP" or "DAILY_55D"
 
 
 def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -> str:
@@ -155,6 +156,82 @@ def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -
 def get_armed_store_path(market: str, data_dir: str = "data/fast_trigger") -> str:
     m = market.strip().lower()
     return str(Path(data_dir) / f"armed_list_{m}.json")
+
+
+def get_daily_armed_store_path(market: str, data_dir: str = "data/fast_trigger") -> str:
+    m = market.strip().lower()
+    return str(Path(data_dir) / f"armed_daily_{m}.json")
+
+
+def save_daily_armed_candidates(
+    market: str,
+    candidates: Sequence[Dict[str, Any]],
+    as_of_date: str,
+    data_dir: str = "data/fast_trigger",
+) -> int:
+    """Atomically stores Daily 55-Day High coiled leaders armed at EOD for next session's live tripwire."""
+    mkt = market.strip().upper()
+    if mkt not in ("US", "NSE"):
+        return 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    armed_objs: List[ArmedCandidate] = []
+    for item in candidates:
+        armed_objs.append(
+            ArmedCandidate(
+                symbol=str(item["symbol"]).upper(),
+                session_date=as_of_date,
+                pivot=float(item["pivot"]),
+                structural_stop=float(item["structural_stop"]),
+                atr=float(item["atr"]),
+                score=float(item.get("score", 85.0)),
+                time_armed_utc=now_iso,
+                direction=1,
+                state_at_arm="DAILY_55D_COIL",
+                distance_atr=None,
+                context_summary=str(item.get("context_summary", "")),
+                source_timeframe="DAILY_55D",
+            )
+        )
+    store = ArmedListStore(get_daily_armed_store_path(mkt, data_dir))
+    store.save(session_date=as_of_date, candidates=armed_objs, replace_existing=True)
+    return len(armed_objs)
+
+
+def load_fresh_daily_armed(
+    market: str,
+    today_local: str,
+    data_dir: str = "data/fast_trigger",
+    max_age_days: int = 5,
+) -> List[ArmedCandidate]:
+    """
+    Loads EOD-armed Daily 55D candidates saved within the last `max_age_days`
+    (covers weekends & 3-day market holidays cleanly) and scopes session_date to `today_local`.
+    """
+    p = Path(get_daily_armed_store_path(market, data_dir))
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        as_of = data.get("session_date")
+        if not as_of:
+            return []
+        dt_today = datetime.strptime(today_local, "%Y-%m-%d").date()
+        dt_asof = datetime.strptime(str(as_of), "%Y-%m-%d").date()
+        age = (dt_today - dt_asof).days
+        if age < 0 or age > max_age_days:
+            return []
+        out: List[ArmedCandidate] = []
+        for item in data.get("candidates", []):
+            try:
+                c = ArmedCandidate(**item)
+                c.session_date = today_local
+                c.source_timeframe = "DAILY_55D"
+                out.append(c)
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return []
 
 
 def save_armed_from_scan(
@@ -420,16 +497,28 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
         else:
             vol_vwap_parts.append(f"Below VWAP <code>{cur}{ev.vwap:.2f}</code> ⚠️")
 
-    lines = [
-        f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})",
-        f"<i>{ts_line} · {ev.provider}</i>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)",
-        f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
-        f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
-        f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
-        f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Calibrated Score:</b> {ev.score:.0f}/100",
-    ]
+    if ev.source_timeframe == "DAILY_55D":
+        lines = [
+            f"🏆 <b>DAILY 55D LIVE BREAKOUT — {ev.symbol}</b> ({ev.market})",
+            f"<i>{ts_line} · {ev.provider}</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above 55d High)",
+            f"• <b>55-Day Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
+            f"• <b>Initial Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}% · 2.5×ATR)",
+            "• <b>Exit Plan:</b> <b>Uncapped 20-Day Low Trail</b> <i>(NO 2R cap — let winners run!)</i>",
+            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Strength:</b> {ev.score:.0f}/100",
+        ]
+    else:
+        lines = [
+            f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})",
+            f"<i>{ts_line} · {ev.provider}</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)",
+            f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
+            f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
+            f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
+            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Calibrated Score:</b> {ev.score:.0f}/100",
+        ]
     if vol_vwap_parts:
         lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")
     if ev.context_summary:
@@ -509,7 +598,7 @@ class LiveTripwireMonitor:
                 continue
             try:
                 obj = json.loads(ln)
-                keys.add((obj.get("market"), obj.get("session_date"), obj.get("symbol")))
+                keys.add((obj.get("market"), obj.get("session_date"), obj.get("symbol"), obj.get("source_timeframe", "1H_VCP")))
             except Exception:
                 continue
         return keys
@@ -532,7 +621,8 @@ class LiveTripwireMonitor:
         fired_now: List[TripwireEvent] = []
 
         for cand in armed:
-            key = (mkt, cand.session_date, cand.symbol)
+            tf_tag = getattr(cand, "source_timeframe", "1H_VCP") or "1H_VCP"
+            key = (mkt, cand.session_date, cand.symbol, tf_tag)
             if key in self._fired_keys:
                 continue
             if cand.score < self.cfg.min_score_to_alert:
@@ -583,6 +673,7 @@ class LiveTripwireMonitor:
                         day_volume=day_vol,
                         vwap=round(vwap, 4) if vwap is not None else None,
                         context_summary=getattr(cand, "context_summary", "") or "",
+                        source_timeframe=tf_tag,
                     )
                     self._fired_keys.add(key)
                     self._append_event(ev)
@@ -604,11 +695,13 @@ class LiveTripwireMonitor:
         tz_name = "America/New_York" if mkt == "US" else ("Asia/Kolkata" if mkt == "NSE" else "UTC")
         today_local = now_ref.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
         store = ArmedListStore(get_armed_store_path(mkt, str(self.data_dir)))
-        armed = store.load(session_date=today_local)
+        armed_1h = store.load(session_date=today_local)
+        armed_daily = load_fresh_daily_armed(mkt, today_local=today_local, data_dir=str(self.data_dir))
+        armed = list(armed_daily) + list(armed_1h)
         if not armed:
-            return {"market": mkt, "armed": 0, "quoted": 0, "fired": 0, "error": None}
+            return {"market": mkt, "armed": 0, "armed_daily": 0, "armed_1h": 0, "quoted": 0, "fired": 0, "error": None}
 
-        syms = [c.symbol for c in armed]
+        syms = list(dict.fromkeys(c.symbol for c in armed))
         if mkt == "US":
             quotes, err = fetch_alpaca_live_quotes(syms, feed=self.cfg.alpaca_feed, env_path=self.env_path)
             provider = f"Alpaca Live ({self.cfg.alpaca_feed.upper()})"

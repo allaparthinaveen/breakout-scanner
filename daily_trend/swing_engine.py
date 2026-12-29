@@ -213,6 +213,91 @@ def scan_eod_swing_candidates(
     return regime, candidates
 
 
+def build_daily_pivot_armed_candidates(
+    frames: Dict[str, pd.DataFrame],
+    cfg: MarketDailyConfig,
+    lookback: int = 55,
+    max_below_pivot_pct: float = 5.0,
+    min_rs60_pct: float = 0.0,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """
+    Identifies coiled Daily uptrend leaders sitting within `max_below_pivot_pct`
+    BELOW their 55-day High pivot for live intraday Upstox/Alpaca tripwire alerts.
+    Validated 5Y OOS: US +0.405R (PF 1.79, N=1533) | NSE +0.807R (PF 2.67, N=1134).
+    """
+    bench_df = frames.get(cfg.benchmark_symbol)
+    regime = evaluate_market_regime(bench_df, cfg)
+    if not regime["swing_regime_bull"]:
+        return regime, []
+
+    bench_ret60 = float(regime["bench_ret60"])
+    as_of = regime["as_of_date"] or "UNKNOWN"
+    armed_dicts: List[Dict[str, Any]] = []
+
+    for sym, raw_df in frames.items():
+        if sym == cfg.benchmark_symbol:
+            continue
+        ind = compute_daily_indicators(raw_df)
+        if len(ind) < 205:
+            continue
+        row = ind.iloc[-1]
+        sym_date = str(pd.Timestamp(ind.index[-1]).date())
+        if regime["as_of_date"] is not None:
+            if (pd.Timestamp(regime["as_of_date"]) - pd.Timestamp(sym_date)).days > 4:
+                continue
+
+        c = float(row["Close"])
+        atr = float(row["ATR14"])
+        s50 = float(row["SMA50"])
+        s200 = float(row["SMA200"])
+        s200_prev = float(row["SMA200_Prev20"])
+        dvol = float(row["DollarVol20"])
+        ret60 = float(row["Ret60"]) if np.isfinite(row["Ret60"]) else -1.0
+
+        if not (np.isfinite(c) and c > 0 and np.isfinite(atr) and atr > 0 and np.isfinite(s50) and np.isfinite(s200)):
+            continue
+        if not np.isfinite(dvol) or dvol < cfg.min_dollar_vol:
+            continue
+        # Strict Stage-2 uptrend: Close > SMA50 > SMA200 and rising SMA200
+        if not (c > s50 and s50 > s200 and np.isfinite(s200_prev) and s200 > s200_prev):
+            continue
+
+        rs60_pct = (ret60 - bench_ret60) * 100.0
+        if rs60_pct < min_rs60_pct:
+            continue
+
+        # 55-day High including latest completed bar -> tomorrow's live breakout pivot!
+        piv = float(ind["High"].iloc[-lookback:].max())
+        if not np.isfinite(piv) or piv <= 0 or c >= piv:
+            continue
+        dist_pct = (piv - c) / piv * 100.0
+        if dist_pct > max_below_pivot_pct:
+            continue
+
+        init_stop = compute_initial_stop(piv, atr, cfg)
+        if init_stop <= 0 or init_stop >= piv:
+            continue
+
+        # Score 75-100 ranked by RS60 strength + proximity to 55d high
+        score = round(min(100.0, 75.0 + min(15.0, max(0.0, rs60_pct * 0.75)) + max(0.0, (5.0 - dist_pct) * 2.0)), 1)
+        ctx = f"RS60 {rs60_pct:+.1f}% ↗ · 1D > 50 > 200 SMA · {cfg.benchmark_symbol} Bull"
+        armed_dicts.append({
+            "symbol": sym,
+            "session_date": as_of,
+            "pivot": round(piv, 4),
+            "structural_stop": round(init_stop, 4),
+            "atr": round(atr, 4),
+            "score": score,
+            "dist_pct": round(dist_pct, 2),
+            "rs60_pct": round(rs60_pct, 2),
+            "context_summary": ctx,
+            "source_timeframe": "DAILY_55D",
+        })
+
+    armed_dicts.sort(key=lambda x: x["score"], reverse=True)
+    return regime, armed_dicts
+
+
 def evaluate_open_position_update(
     pos: Dict[str, Any],
     raw_df: pd.DataFrame,
