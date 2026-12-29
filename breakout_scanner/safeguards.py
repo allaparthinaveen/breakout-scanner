@@ -80,20 +80,22 @@ class ProductionSafeguards:
     def check_stale_data(
         self,
         symbol: str,
-        latest_timestamp: float,
+        latest_timestamp: Optional[float],
         max_delay_seconds: Optional[int] = None,
         timeframe_seconds: int = 0
     ) -> bool:
         """
         Validates that the incoming market data is not severely delayed.
+        Fails CLOSED if stale-data enforcement is enabled and timestamp is missing/invalid.
         Accounts for candle open timestamp semantics via timeframe_seconds.
         """
-        if latest_timestamp <= 0:
-            return True
-
         # Check if stale data enforcement is disabled in config
         if not self.cfg.get('safeguards', {}).get('enforce_stale_data', True):
             return True
+
+        if latest_timestamp is None or latest_timestamp <= 0:
+            logger.warning(f"⚠️ Missing or invalid timestamp for {symbol} ({latest_timestamp}); failing closed.")
+            return False
 
         if max_delay_seconds is None:
             max_delay_seconds = int(self.cfg.get('safeguards', {}).get(
@@ -167,16 +169,19 @@ class ProductionSafeguards:
         timeframe_seconds: int = 0,
         bid: Optional[float] = None,
         ask: Optional[float] = None,
-        volume: Optional[float] = None
+        volume: Optional[float] = None,
+        is_estimated_spread: bool = False,
+        quote_source: Optional[str] = None,
     ) -> bool:
         """
         Master gatekeeper function. Must return True before any order/alert is sent to live path.
         Enforces:
         1. Kill-switch check (env / lockfile / manual)
         2. Daily loss limit circuit breaker
-        3. Stale data detection (>120s)
-        4. Bid-ask spread and liquidity floor
-        5. Max structural stop risk cap
+        3. Stale / missing timestamp fail-closed detection
+        4. Stop direction sanity check (long stop < entry; short stop > entry)
+        5. Real vs estimated bid-ask spread provenance and liquidity floor
+        6. Max structural stop risk cap
         """
         self.last_rejection_reason = None
         if self.kill_switch_active or self.check_kill_switch_triggers():
@@ -187,8 +192,13 @@ class ProductionSafeguards:
         if not self.check_daily_loss_limit(current_capital):
             self.last_rejection_reason = "DAILY_LOSS_LIMIT: Daily loss limit breached"
             return False
-            
-        if current_timestamp is not None and current_timestamp > 0:
+
+        # Fail CLOSED on missing/invalid timestamp whenever stale-data enforcement is active
+        if self.cfg.get('safeguards', {}).get('enforce_stale_data', True):
+            if current_timestamp is None or current_timestamp <= 0:
+                self.last_rejection_reason = "MISSING_TIMESTAMP: Market data timestamp is missing or invalid"
+                logger.warning(f"⚠️ [{setup.symbol}] Missing/invalid candle timestamp ({current_timestamp}); failing closed.")
+                return False
             if not self.check_stale_data(setup.symbol, current_timestamp, timeframe_seconds=timeframe_seconds):
                 max_delay_seconds = int(self.cfg.get('safeguards', {}).get(
                     'max_stale_data_seconds',
@@ -197,7 +207,34 @@ class ProductionSafeguards:
                 self.last_rejection_reason = f"STALE_DATA: Market data exceeds {max_delay_seconds}s staleness cap"
                 return False
 
+        # Validate stop direction whenever entry & stop are present
+        if setup.entry is not None and setup.stop is not None and setup.entry > 0 and setup.stop > 0:
+            state_val = setup.state.value if hasattr(setup.state, "value") else str(setup.state or "")
+            direction = getattr(setup, "direction", 0)
+            if direction not in (1, -1):
+                direction = 1 if state_val == "BUY" else (-1 if state_val == "SELL" else 0)
+            if direction == 1 and setup.stop >= setup.entry:
+                self.last_rejection_reason = f"INVALID_STOP_DIRECTION: Long stop {setup.stop} >= entry {setup.entry}"
+                logger.warning(f"[{setup.symbol}] Trade rejected by safeguards: {self.last_rejection_reason}")
+                return False
+            if direction == -1 and setup.stop <= setup.entry:
+                self.last_rejection_reason = f"INVALID_STOP_DIRECTION: Short stop {setup.stop} <= entry {setup.entry}"
+                logger.warning(f"[{setup.symbol}] Trade rejected by safeguards: {self.last_rejection_reason}")
+                return False
+
+        # Record quote provenance explicitly so downstream consumers distinguish real vs estimated spreads
+        if quote_source is not None:
+            setattr(setup, "quote_source", quote_source)
+        setattr(setup, "is_estimated_spread", bool(is_estimated_spread))
+
         if bid is not None and ask is not None:
+            require_real_quote = bool(self.cfg.get('safeguards', {}).get('require_real_quote_spread', False))
+            if is_estimated_spread:
+                if require_real_quote:
+                    self.last_rejection_reason = "ESTIMATED_SPREAD_REJECTED: Real bid/ask quote unavailable"
+                    logger.warning(f"⚠️ [{setup.symbol}] Rejected: only estimated spread available and require_real_quote_spread=True.")
+                    return False
+                logger.info(f"ℹ️ [{setup.symbol}] Spread check using ESTIMATED spread (no real Level-1 bid/ask quote).")
             if volume is None:
                 self.last_rejection_reason = "MISSING_VOLUME: Liquidity volume unavailable"
                 logger.warning(f"⚠️ Missing liquidity volume for {setup.symbol}; rejecting without synthetic fallback.")

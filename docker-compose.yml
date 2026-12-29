@@ -9,7 +9,6 @@ services:
     restart: unless-stopped
     environment:
       - AWS_DEFAULT_REGION=ap-southeast-1
-      - KILL_SWITCH=FALSE
     env_file:
       - path: .env
         required: false

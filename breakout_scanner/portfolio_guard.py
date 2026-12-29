@@ -99,6 +99,15 @@ class PositionSizer:
             alloc.reason = "INVALID_PRICES: Entry and stop must be positive, non-equal values"
             return alloc
 
+        if direction == 1 and stop >= entry:
+            alloc.status = "REJECTED"
+            alloc.reason = f"INVALID_STOP_DIRECTION: Long stop {stop} must be strictly below entry {entry}"
+            return alloc
+        if direction == -1 and stop <= entry:
+            alloc.status = "REJECTED"
+            alloc.reason = f"INVALID_STOP_DIRECTION: Short stop {stop} must be strictly above entry {entry}"
+            return alloc
+
         per_share_risk = abs(entry - stop)
         target_dollar_risk = self.account_equity * (self.risk_per_trade_pct / 100.0)
         max_capital_for_trade = self.account_equity * (self.max_position_size_pct / 100.0)

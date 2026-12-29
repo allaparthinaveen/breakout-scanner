@@ -247,10 +247,12 @@ def test_p1_1_pre_trade_safeguard_spread_rejection():
     s.state = State.BUY
     s.risk_pct = 2.0
 
+    import time
+    now_ts = time.time()
     # Normal spread (0.10%) passes
-    ok = safeguards.pre_trade_validation(s, current_capital=100000, bid=99.9, ask=100.0, volume=50000)
+    ok = safeguards.pre_trade_validation(s, current_capital=100000, current_timestamp=now_ts, bid=99.9, ask=100.0, volume=50000)
     assert ok is True
 
     # Blown out spread (1.5%) is rejected
-    rejected = safeguards.pre_trade_validation(s, current_capital=100000, bid=98.5, ask=100.0, volume=50000)
+    rejected = safeguards.pre_trade_validation(s, current_capital=100000, current_timestamp=now_ts, bid=98.5, ask=100.0, volume=50000)
     assert rejected is False

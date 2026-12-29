@@ -60,8 +60,10 @@ class TradeRejectionGate:
         if setup.state not in (State.BUY, State.SELL):
             return rejections
 
-        # 1. Missing Structural Stop / Zero collapse
+        # 1. Missing Structural Stop / Zero collapse / Invalid Stop Direction
+        stop_direction_valid = True
         if setup.entry is None or setup.stop is None or setup.entry <= 0 or setup.stop <= 0:
+            stop_direction_valid = False
             rejections.append(RejectionDecision(
                 approved=False,
                 rejection_code="MISSING_STRUCTURAL_STOP",
@@ -69,14 +71,33 @@ class TradeRejectionGate:
                 details={"entry": setup.entry, "stop": setup.stop}
             ))
         elif setup.entry == setup.stop:
+            stop_direction_valid = False
             rejections.append(RejectionDecision(
                 approved=False,
                 rejection_code="ZERO_RISK_COLLAPSE",
                 reason="ZERO_RISK_COLLAPSE: Entry and stop prices are identical.",
                 details={"entry": setup.entry, "stop": setup.stop}
             ))
+        else:
+            target_dir = setup.direction if setup.direction in (1, -1) else (1 if setup.state == State.BUY else -1)
+            if target_dir == 1 and setup.stop >= setup.entry:
+                stop_direction_valid = False
+                rejections.append(RejectionDecision(
+                    approved=False,
+                    rejection_code="INVALID_STOP_DIRECTION",
+                    reason=f"INVALID_STOP_DIRECTION: Long stop {setup.stop} must be strictly below entry {setup.entry}.",
+                    details={"direction": target_dir, "entry": setup.entry, "stop": setup.stop}
+                ))
+            elif target_dir == -1 and setup.stop <= setup.entry:
+                stop_direction_valid = False
+                rejections.append(RejectionDecision(
+                    approved=False,
+                    rejection_code="INVALID_STOP_DIRECTION",
+                    reason=f"INVALID_STOP_DIRECTION: Short stop {setup.stop} must be strictly above entry {setup.entry}.",
+                    details={"direction": target_dir, "entry": setup.entry, "stop": setup.stop}
+                ))
 
-        if setup.entry and setup.stop and setup.entry > 0 and setup.stop > 0 and setup.entry != setup.stop:
+        if stop_direction_valid and setup.entry and setup.stop and setup.entry > 0 and setup.stop > 0 and setup.entry != setup.stop:
             per_share_risk = abs(setup.entry - setup.stop)
             risk_pct = (per_share_risk / setup.entry) * 100.0
 

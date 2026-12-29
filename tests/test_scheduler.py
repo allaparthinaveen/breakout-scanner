@@ -154,8 +154,13 @@ def test_scheduler_scan_and_deduplication(tmp_path):
     # Mock watchlist symbols
     scheduler.load_symbols = MagicMock(return_value=["DOT-USD", "NVDA", "STALE-COIN"])
 
-    # Mock Telegram dispatch
+    # Mock Telegram dispatch and live quote provider (offline-safe, non-fabricated volume)
     scheduler.send_telegram_alert = MagicMock(return_value=True)
+    scheduler.provider.get_ticker_quote = MagicMock(return_value={
+        "symbol": "DOT-USD", "last_price": 1.2820, "bid": 1.2815, "ask": 1.2825,
+        "volume": 250000.0, "spread_pct": 0.078, "quote_source": "REAL_QUOTE",
+        "is_estimated_spread": False, "estimated_spread_pct": None,
+    })
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 

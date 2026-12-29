@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Dict, Optional
 from .models import Setup, State
 
 class RiskEngine:
@@ -48,13 +48,17 @@ class RiskEngine:
         else:
             return entry - (risk * rr)
             
-    def validate_structural_risk(self, entry: float, stop: float) -> tuple:
+    def validate_structural_risk(self, entry: float, stop: float, direction: Optional[int] = None) -> tuple:
         """
-        Validates whether the structural risk is within acceptable parameters.
+        Validates whether the structural risk and stop direction are within acceptable parameters.
         Returns: (is_valid: bool, risk_pct: float, reason: str)
         """
-        if entry is None or stop is None or entry <= 0:
+        if entry is None or stop is None or entry <= 0 or stop <= 0:
             return False, 0.0, "INVALID_PRICES"
+        if direction == 1 and stop >= entry:
+            return False, 0.0, f"INVALID_STOP_DIRECTION (Long stop {stop} >= entry {entry})"
+        if direction == -1 and stop <= entry:
+            return False, 0.0, f"INVALID_STOP_DIRECTION (Short stop {stop} <= entry {entry})"
             
         risk_pct = (abs(entry - stop) / entry) * 100.0
         max_stop = self.cfg['risk'].get('max_stop_pct', 5.0)
@@ -65,12 +69,23 @@ class RiskEngine:
             
         return True, risk_pct, "VALID"
 
-    def calculate_position_size(self, capital: float, entry: float, stop: float, current_positions: int = 0) -> float:
+    def calculate_position_size(
+        self,
+        capital: float,
+        entry: float,
+        stop: float,
+        current_positions: int = 0,
+        direction: Optional[int] = None,
+    ) -> float:
         """
         Calculates position size factoring in account size, risk %, and limits.
         Ensures exact dollar risk equals capital * risk_per_trade_pct (e.g. 1.0%).
         """
-        if entry is None or stop is None or entry <= 0:
+        if entry is None or stop is None or entry <= 0 or stop <= 0:
+            return 0.0
+        if direction == 1 and stop >= entry:
+            return 0.0
+        if direction == -1 and stop <= entry:
             return 0.0
 
         max_positions = self.cfg['risk'].get('max_positions', 5)

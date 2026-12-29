@@ -224,8 +224,16 @@ class YFinanceProvider(MarketDataProvider):
         if last_price is None and fallback_price is not None:
             last_price = fallback_price
 
-        # Synthetic spread fallback if bid or ask is missing, inverted, or zero
-        if (bid is None or ask is None or bid <= 0 or ask <= 0 or bid >= ask) and last_price and last_price > 0:
+        has_real_quote = bool(
+            bid is not None and ask is not None and bid > 0 and ask > 0 and bid < ask
+        )
+        is_estimated_spread = False
+
+        # Estimated spread fallback ONLY when real bid/ask is missing, inverted, or zero;
+        # explicitly flagged via `is_estimated_spread` & `quote_source` so callers never
+        # confuse an ATR/baseline estimate with a real Level-1 exchange quote.
+        if not has_real_quote and last_price and last_price > 0:
+            is_estimated_spread = True
             if atr is not None and atr > 0:
                 spread_pct = max(0.05, 0.05 * (atr / last_price) * 100.0)
             else:
@@ -239,11 +247,21 @@ class YFinanceProvider(MarketDataProvider):
         if bid and ask and ask > 0:
             spread_pct = round(((ask - bid) / ask) * 100.0, 3)
 
+        if has_real_quote:
+            quote_source = "REAL_QUOTE"
+        elif is_estimated_spread:
+            quote_source = "ESTIMATED_SPREAD"
+        else:
+            quote_source = "UNAVAILABLE"
+
         return {
             "symbol": symbol,
             "last_price": last_price,
             "bid": bid,
             "ask": ask,
-            "volume": volume if volume is not None else 100000.0,
+            "volume": volume,  # Never fabricate synthetic liquidity volume when real volume is missing
             "spread_pct": spread_pct,
+            "quote_source": quote_source,
+            "is_estimated_spread": is_estimated_spread,
+            "estimated_spread_pct": spread_pct if is_estimated_spread else None,
         }

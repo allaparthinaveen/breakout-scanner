@@ -232,8 +232,9 @@ def test_safeguards_max_structural_stop_cap():
     setup_wide = Setup(symbol="WIDE", risk_pct=6.5)
     setup_normal = Setup(symbol="OK", risk_pct=2.5)
 
-    assert safeguards.pre_trade_validation(setup_wide, current_capital=100000.0) is False
-    assert safeguards.pre_trade_validation(setup_normal, current_capital=100000.0) is True
+    now_ts = time.time()
+    assert safeguards.pre_trade_validation(setup_wide, current_capital=100000.0, current_timestamp=now_ts) is False
+    assert safeguards.pre_trade_validation(setup_normal, current_capital=100000.0, current_timestamp=now_ts) is True
 
 
 # =====================================================================

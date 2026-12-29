@@ -276,6 +276,7 @@ def test_telegram_delivery_failure_decoupled_from_state():
     # Simulate failed Telegram delivery
     scheduler.send_telegram_alert = MagicMock(return_value=False)
 
+    from datetime import datetime, timezone
     s = Setup(
         symbol="AAPL",
         state=State.BUY,
@@ -289,11 +290,17 @@ def test_telegram_delivery_failure_decoupled_from_state():
         tp1=230.0,
         tp2=240.0,
         bars_since_breakout=0,
+        breakout_time=datetime.now(timezone.utc).isoformat(),
         friction_r=0.08
     )
 
     scheduler.load_symbols = MagicMock(return_value=["AAPL"])
     scheduler.scanner.scan = MagicMock(return_value=[s])
+    scheduler.provider.get_ticker_quote = MagicMock(return_value={
+        "symbol": "AAPL", "last_price": 220.20, "bid": 220.15, "ask": 220.25,
+        "volume": 250000.0, "spread_pct": 0.045, "quote_source": "REAL_QUOTE",
+        "is_estimated_spread": False, "estimated_spread_pct": None,
+    })
 
     result = scheduler.scan_and_alert()
     # Alert was attempted, sent failed, but method finishes cleanly

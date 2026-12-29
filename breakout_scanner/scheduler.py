@@ -595,14 +595,15 @@ class SessionScheduler:
             if not is_latest_candle:
                 continue
 
-            candle_epoch = time.time()
+            # Never fabricate time.time() when breakout_time is missing/unparseable (fail closed in safeguards)
+            candle_epoch = None
             if hasattr(s, 'breakout_time') and s.breakout_time:
                 try:
                     candle_epoch = datetime.fromisoformat(str(s.breakout_time)).timestamp()
                 except Exception:
-                    pass
+                    candle_epoch = None
 
-            # P1-1: Fetch reliable quote or synthetic spread for execution price validation
+            # P1-1: Fetch reliable quote or explicitly-tagged estimated spread for execution validation
             quote = {}
             if hasattr(self.provider, "get_ticker_quote"):
                 try:
@@ -622,7 +623,9 @@ class SessionScheduler:
                 timeframe_seconds=3600,
                 bid=quote.get("bid"),
                 ask=quote.get("ask"),
-                volume=quote.get("volume")
+                volume=quote.get("volume"),
+                is_estimated_spread=bool(quote.get("is_estimated_spread", False)),
+                quote_source=quote.get("quote_source"),
             ):
                 safeguards_rejected += 1
                 s.safeguard_rejected = True
