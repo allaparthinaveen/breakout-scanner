@@ -54,6 +54,7 @@ def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
         telegram_enabled=True,
         allow_1h_vcp_telegram=True,
         confirm_ticks=2,
+        min_hold_seconds=0,
         max_extension_pct=1.5,
         data_dir=str(tmp_path),
     )
@@ -285,7 +286,7 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
     sent = []
     cfg = TripwireConfig(
         enabled=True, telegram_enabled=True, allow_1h_vcp_telegram=True, confirm_ticks=1,
-        min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
+        min_hold_seconds=0, min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
         data_dir=str(tmp_path),
     )
     mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
@@ -375,7 +376,10 @@ def test_daily_55d_pivot_arming_and_gold_banner_live_trigger(tmp_path: Path, mon
 
     # Verify gold banner fires on live cross > 3100 + 0.15%
     sent = []
-    tw_cfg = TripwireConfig(enabled=True, telegram_enabled=True, confirm_ticks=1, min_extension_pct=0.15, data_dir=str(tmp_path))
+    tw_cfg = TripwireConfig(
+        enabled=True, telegram_enabled=True, confirm_ticks=1,
+        daily_min_hold_seconds=0, min_extension_pct=0.15, data_dir=str(tmp_path),
+    )
     mon = LiveTripwireMonitor(cfg=tw_cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
     monkeypatch.setattr(
         "fast_trigger.tripwire.fetch_upstox_live_quotes",
@@ -443,7 +447,7 @@ def test_phase4_logs_below_70_with_all_factors_and_backfills_outcomes(tmp_path: 
     sent = []
     cfg = TripwireConfig(
         enabled=True, telegram_enabled=True, allow_1h_vcp_telegram=True, confirm_ticks=1,
-        min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
+        min_hold_seconds=0, min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
         data_dir=str(tmp_path),
     )
     mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
@@ -500,6 +504,8 @@ def test_1h_vcp_telegram_suppressed_by_default_while_logged_and_daily_55d_still_
         enabled=True,
         telegram_enabled=True,
         confirm_ticks=1,
+        min_hold_seconds=0,
+        daily_min_hold_seconds=0,
         min_extension_pct=0.15,
         max_extension_pct=1.5,
         min_score_to_alert=70.0,
@@ -624,6 +630,68 @@ def test_backfill_daily_55d_stop_check_stays_open_trails_20d_low_and_recomputes_
     assert rows2["RUNNER"]["exit_reason"] == "STOP_TRAIL_HIT"
     assert rows2["RUNNER"]["exit_price"] == 120.0
     assert rows2["RUNNER"]["outcome_r_after_costs"] > 3.0  # Captured the +3R winner via 20-day low trail!
+
+
+def test_five_alert_hygiene_fixes_iex_label_hold_time_atr_sizing_and_no_rank(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from fast_trigger.tripwire import LiveQuote
+
+    sent = []
+    # Production defaults: daily_min_hold_seconds=300 (5 min acceptance), confirm_ticks=2
+    cfg = TripwireConfig(
+        enabled=True,
+        telegram_enabled=True,
+        confirm_ticks=2,
+        daily_min_hold_seconds=300,
+        min_extension_pct=0.15,
+        max_extension_pct=1.5,
+        data_dir=str(tmp_path),
+    )
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+    cand = ArmedCandidate(
+        symbol="NVDA",
+        session_date="2026-12-29",
+        pivot=150.0,
+        structural_stop=135.0,  # ~10% wide trend stop
+        atr=6.0,
+        score=99.0,
+        time_armed_utc="2026-12-29T00:00:00+00:00",
+        context_summary="RS60 +24.0% ↗ · 1D > 50 > 200 SMA · SPY Bull",
+        source_timeframe="DAILY_55D",
+    )
+    t0 = datetime(2026, 12, 29, 14, 45, 0, tzinfo=timezone.utc)
+    q = {"NVDA": LiveQuote(price=150.60, volume=7100.0, vwap=150.10)}  # +0.40% = 0.10xATR
+
+    # Tick 1 at t0 -> starts hold timer, must NOT fire
+    assert mon.evaluate_prices("US", [cand], q, "Alpaca Live (IEX)", now_utc=t0) == []
+    # Tick 2 at t0 + 60s -> 2 ticks reached, but only 60s < 300s -> MUST NOT fire!
+    assert mon.evaluate_prices("US", [cand], q, "Alpaca Live (IEX)", now_utc=t0 + timedelta(seconds=60)) == []
+    # Dip below pivot at t0 + 120s -> resets hold timer cleanly!
+    assert mon.evaluate_prices("US", [cand], {"NVDA": LiveQuote(price=149.90, volume=7200.0, vwap=150.0)}, "Alpaca Live (IEX)", now_utc=t0 + timedelta(seconds=120)) == []
+    # Re-breaks above at t0 + 180s -> new hold timer starts at t0 + 180s
+    assert mon.evaluate_prices("US", [cand], q, "Alpaca Live (IEX)", now_utc=t0 + timedelta(seconds=180)) == []
+    # At t0 + 360s (only 180s since re-break < 300s) -> still MUST NOT fire!
+    assert mon.evaluate_prices("US", [cand], q, "Alpaca Live (IEX)", now_utc=t0 + timedelta(seconds=360)) == []
+    # At t0 + 480s (exact 300s since re-break) -> FIRES!
+    evs = mon.evaluate_prices("US", [cand], q, "Alpaca Live (IEX)", now_utc=t0 + timedelta(seconds=480))
+    assert len(evs) == 1
+    assert evs[0].hold_seconds == 300
+    assert evs[0].extension_atr == 0.10
+    assert evs[0].max_size_pct_at_1pct_risk is not None and 9.0 <= evs[0].max_size_pct_at_1pct_risk <= 10.5
+
+    assert len(sent) == 1
+    msg = sent[0]
+    # 1. Partial IEX feed labeled honestly (never pretends to be consolidated Day Vol)
+    assert "IEX Vol" in msg and "partial feed" in msg
+    assert "Above IEX VWAP" in msg
+    # 2. Time-based acceptance shown clearly
+    assert "5m 00s" in msg
+    # 3. ATR-relative extension shown
+    assert "0.10×ATR" in msg
+    # 4. Position sizing for wide stop shown
+    assert "Sizing @ 1% Risk" in msg and "wide trend stop" in msg
+    # 5. Misleading 99/100 conviction badge removed on DAILY_55D!
+    assert "99/100" not in msg and "Rank:" not in msg
 
 
 

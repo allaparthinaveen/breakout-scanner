@@ -59,6 +59,8 @@ class TripwireConfig:
     allow_1h_vcp_telegram: bool = False   # 1H_VCP is net negative across all score buckets -> log-only by default!
     poll_interval_sec: int = 30
     confirm_ticks: int = 2
+    min_hold_seconds: int = 180           # 3-min time-based acceptance above pivot for 1H_VCP
+    daily_min_hold_seconds: int = 300     # 5-min time-based acceptance above pivot for DAILY_55D
     min_extension_pct: float = 0.15       # Filters ₹0.01 / +0.01% micro-kisses
     max_extension_pct: float = 1.5
     min_score_to_alert: float = 70.0      # Filters low-score (<70) noise
@@ -85,6 +87,8 @@ class TripwireConfig:
 
         poll_s = max(15, min(300, int(_get("FAST_TRIGGER_POLL_SEC", "30") or "30")))
         ticks = max(1, min(5, int(_get("FAST_TRIGGER_CONFIRM_TICKS", "2") or "2")))
+        min_hold_s = max(0, min(3600, int(_get("FAST_TRIGGER_MIN_HOLD_SEC", "180") or "180")))
+        daily_hold_s = max(0, min(3600, int(_get("FAST_TRIGGER_DAILY_MIN_HOLD_SEC", "300") or "300")))
         min_ext = max(0.0, float(_get("FAST_TRIGGER_MIN_EXT_PCT", "0.15") or "0.15"))
         max_ext = float(_get("FAST_TRIGGER_MAX_EXT_PCT", "1.5") or "1.5")
         min_sc = float(_get("FAST_TRIGGER_MIN_SCORE", "70") or "70")
@@ -98,6 +102,8 @@ class TripwireConfig:
             allow_1h_vcp_telegram=_bool("FAST_TRIGGER_ALLOW_1H_VCP_TELEGRAM", False),
             poll_interval_sec=poll_s,
             confirm_ticks=ticks,
+            min_hold_seconds=min_hold_s,
+            daily_min_hold_seconds=daily_hold_s,
             min_extension_pct=min_ext,
             max_extension_pct=max_ext,
             min_score_to_alert=min_sc,
@@ -128,6 +134,9 @@ class TripwireEvent:
     vwap: Optional[float] = None
     context_summary: str = ""
     source_timeframe: str = "1H_VCP"   # "1H_VCP" or "DAILY_55D"
+    hold_seconds: int = 0
+    extension_atr: Optional[float] = None
+    max_size_pct_at_1pct_risk: Optional[float] = None
     # Phase 4 forward-audit fields (logged for ALL triggers, including score < 70!)
     alert_sent: bool = False
     minutes_to_close: Optional[int] = None
@@ -507,46 +516,74 @@ def _format_event_timestamps(triggered_at_utc: str, market: str) -> str:
         return triggered_at_utc
 
 
+def _format_hold_duration(hold_seconds: int, confirm_ticks: int) -> str:
+    if hold_seconds >= 60:
+        mins, secs = divmod(int(hold_seconds), 60)
+        return f"{mins}m {secs:02d}s ({confirm_ticks} checks)"
+    if hold_seconds > 0:
+        return f"{int(hold_seconds)}s ({confirm_ticks} checks)"
+    return f"{confirm_ticks} consecutive checks"
+
+
 def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
     cur = "₹" if ev.market == "NSE" else "$"
     ts_line = _format_event_timestamps(ev.triggered_at_utc, ev.market)
 
+    is_partial_iex = (ev.market == "US" and "IEX" in (ev.provider or "").upper())
     vol_vwap_parts: List[str] = []
     if ev.day_volume is not None and ev.day_volume > 0:
-        vol_vwap_parts.append(f"Day Vol <code>{_format_volume_short(ev.day_volume)}</code>")
-    if ev.vwap is not None and ev.vwap > 0:
-        if ev.live_price >= ev.vwap:
-            vol_vwap_parts.append(f"Above VWAP <code>{cur}{ev.vwap:.2f}</code> ✅")
+        if is_partial_iex:
+            vol_vwap_parts.append(f"IEX Vol <code>{_format_volume_short(ev.day_volume)}</code> <i>(partial feed)</i>")
         else:
-            vol_vwap_parts.append(f"Below VWAP <code>{cur}{ev.vwap:.2f}</code> ⚠️")
+            vol_vwap_parts.append(f"Day Vol <code>{_format_volume_short(ev.day_volume)}</code>")
+    if ev.vwap is not None and ev.vwap > 0:
+        vwap_lbl = "IEX VWAP" if is_partial_iex else "VWAP"
+        if ev.live_price >= ev.vwap:
+            vol_vwap_parts.append(f"Above {vwap_lbl} <code>{cur}{ev.vwap:.2f}</code> ✅")
+        else:
+            vol_vwap_parts.append(f"Below {vwap_lbl} <code>{cur}{ev.vwap:.2f}</code> ⚠️")
+
+    ext_atr_val = ev.extension_atr
+    if ext_atr_val is None and ev.atr and ev.atr > 0:
+        ext_atr_val = round((ev.live_price - ev.pivot) / ev.atr, 2)
+    ext_atr_str = f" · {ext_atr_val:.2f}×ATR" if ext_atr_val is not None else ""
+
+    size_pct = ev.max_size_pct_at_1pct_risk
+    if size_pct is None and ev.risk_pct and ev.risk_pct > 0:
+        size_pct = round(min(20.0, 100.0 / ev.risk_pct), 1)
+    hold_str = _format_hold_duration(getattr(ev, "hold_seconds", 0) or 0, ev.confirm_ticks)
 
     if ev.source_timeframe == "DAILY_55D":
+        size_note = f"max <code>{size_pct:.1f}%</code> of account <i>(wide trend stop — size down)</i>" if size_pct is not None else "size to stop"
         lines = [
             f"🏆 <b>LIVE BREAKOUT TRIPWIRE [DAILY_55D] — {ev.symbol}</b> ({ev.market})",
             f"<i>{ts_line} · {ev.provider}</i>",
             "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above 55d High)",
+            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b>{ext_atr_str} above 55d High)",
             f"• <b>55-Day Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
             f"• <b>Initial Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}% · 2.5×ATR)",
-            "• <b>Exit Plan:</b> <b>Uncapped 20-Day Low Trail</b> <i>(NO 2R cap — let winners run!)</i>",
-            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>DAILY_55D Rank:</b> {ev.score:.0f}/100",
+            f"• <b>Sizing @ 1% Risk:</b> {size_note}",
+            "• <b>Exit Plan:</b> <b>Uncapped 20-Day Low Trail</b> <i>(multi-week swing — not intraday)</i>",
+            f"• <b>Accepted Above Pivot:</b> {hold_str}",
         ]
     else:
+        size_note = f"max <code>{size_pct:.1f}%</code> of account" if size_pct is not None else "size to stop"
         lines = [
             f"⚡ <b>LIVE BREAKOUT TRIPWIRE [1H_VCP] — {ev.symbol}</b> ({ev.market})",
             f"<i>{ts_line} · {ev.provider}</i>",
             "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)",
+            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b>{ext_atr_str} above pivot)",
             f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
             f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
+            f"• <b>Sizing @ 1% Risk:</b> {size_note}",
             f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
-            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>1H_VCP Score:</b> {ev.score:.0f}/100",
+            f"• <b>Accepted Above Pivot:</b> {hold_str} | <b>Setup Score:</b> {ev.score:.0f}/100 <i>(not probability)</i>",
         ]
     if vol_vwap_parts:
         lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")
     if ev.context_summary:
         lines.append(f"• <b>Context:</b> {ev.context_summary}")
-    lines.append("<i>⚠️ Early live watch alert — verify chart & volume before entry (paper / manual review).</i>")
+    lines.append("<i>⚠️ Chart-watch alert only — verify consolidated volume, chart &amp; earnings before sizing.</i>")
     return "\n".join(lines)
 
 
@@ -858,7 +895,8 @@ class LiveTripwireMonitor:
         self.resolver = UpstoxInstrumentResolver(str(self.data_dir / "upstox_nse_instruments.json"))
         self.telegram_sender = telegram_sender or (lambda msg: dispatch_tripwire_telegram(msg, env_path=self.env_path))
 
-        self._tick_counts: Dict[Tuple[str, str, str], int] = {}
+        self._tick_counts: Dict[Tuple[str, str, str, str], int] = {}
+        self._first_above_utc: Dict[Tuple[str, str, str, str], datetime] = {}
         self._fired_keys: set = self._load_fired_keys()
         self._token_alerted_sessions: set = set()
 
@@ -926,13 +964,20 @@ class LiveTripwireMonitor:
                 if ext_pct > self.cfg.max_extension_pct:
                     # Already ran too far (gap/late chase) — do not alert
                     self._tick_counts[key] = 0
+                    self._first_above_utc.pop(key, None)
                     continue
 
                 cnt = self._tick_counts.get(key, 0) + 1
                 self._tick_counts[key] = cnt
-                if cnt >= self.cfg.confirm_ticks:
+                first_ts = self._first_above_utc.setdefault(key, now_dt)
+                held_sec = max(0, int((now_dt - first_ts).total_seconds()))
+                req_hold_sec = self.cfg.daily_min_hold_seconds if tf_tag == "DAILY_55D" else self.cfg.min_hold_seconds
+
+                if cnt >= self.cfg.confirm_ticks and held_sec >= req_hold_sec:
                     risk_ps = max(px - cand.structural_stop, 1e-6)
                     risk_pct = (risk_ps / px) * 100.0
+                    ext_atr = round((px - cand.pivot) / cand.atr, 2) if (cand.atr and cand.atr > 0) else None
+                    max_sz_pct = round(min(20.0, 100.0 / risk_pct), 1) if risk_pct > 0 else None
                     passes_score = cand.score >= self.cfg.min_score_to_alert
                     is_1h_vcp = (tf_tag == "1H_VCP")
                     telegram_allowed_for_source = (not is_1h_vcp) or self.cfg.allow_1h_vcp_telegram
@@ -958,6 +1003,9 @@ class LiveTripwireMonitor:
                         vwap=round(vwap, 4) if vwap is not None else None,
                         context_summary=getattr(cand, "context_summary", "") or "",
                         source_timeframe=tf_tag,
+                        hold_seconds=held_sec,
+                        extension_atr=ext_atr,
+                        max_size_pct_at_1pct_risk=max_sz_pct,
                         alert_sent=should_send,
                         minutes_to_close=mins_to_close,
                         factor_htf_confirmed=getattr(cand, "factor_htf_confirmed", None),
@@ -969,6 +1017,7 @@ class LiveTripwireMonitor:
                         current_stop=round(cand.structural_stop, 4),
                     )
                     self._fired_keys.add(key)
+                    self._first_above_utc.pop(key, None)
                     # Log EVERY confirmed cross (1H_VCP + DAILY_55D, including score < 70)
                     self._append_event(ev)
 
@@ -977,8 +1026,9 @@ class LiveTripwireMonitor:
                         if should_send:
                             self.telegram_sender(format_tripwire_telegram_html(ev))
             else:
-                # Below pivot or below min push cushion -> reset anti-wick streak
+                # Below pivot or below min push cushion -> reset anti-wick streak & hold timer
                 self._tick_counts[key] = 0
+                self._first_above_utc.pop(key, None)
 
         return fired_now
 
