@@ -223,7 +223,9 @@ def build_daily_pivot_armed_candidates(
     """
     Identifies coiled Daily uptrend leaders sitting within `max_below_pivot_pct`
     BELOW their 55-day High pivot for live intraday Upstox/Alpaca tripwire alerts.
-    Validated 5Y OOS: US +0.405R (PF 1.79, N=1533) | NSE +0.807R (PF 2.67, N=1134).
+    Reproducible 5-year historical benchmark script: `research/backtest_daily_55d_tripwire.py`.
+    NOTE: Historical backtests on the current 2026 watchlist include survivorship bias
+    (historical delistings excluded) and must be validated forward via paper logs.
     """
     bench_df = frames.get(cfg.benchmark_symbol)
     regime = evaluate_market_regime(bench_df, cfg)

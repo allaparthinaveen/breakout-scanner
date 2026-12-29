@@ -848,32 +848,13 @@ class MultiSymbolScanner:
             if daily_df is not None and not daily_df.empty and len(daily_df) >= 55:
                 if setup.htf_data_status != "STALE":
                     setup.htf_data_status = "OK"
-                daily_sma = daily_df['Close'].rolling(50).mean()
-                sma50_curr = daily_sma.iloc[-1]
-                sma50_prev5 = daily_sma.iloc[-5]
-                daily_close = daily_df['Close'].iloc[-1]
-                
-                # Shadow Feature: Daily SMA50 alignment
-                setup.is_above_daily_sma50 = bool(daily_close > sma50_curr)
-                
-                # SMA50 slope check: SMA50[-1] > SMA50[-5]
-                slope_up = sma50_curr > sma50_prev5
-                slope_down = sma50_curr < sma50_prev5
-                
-                if daily_close > sma50_curr and slope_up:
-                    setup.htf_trend = 1
-                elif daily_close < sma50_curr and slope_down:
-                    setup.htf_trend = -1
-                else:
-                    setup.htf_trend = 0
-                
-                # Check HTF alignment with current setup direction
-                if target_dir == 1 and setup.htf_trend == 1:
-                    setup.htf_confirmed = True
-                elif target_dir == -1 and setup.htf_trend == -1:
-                    setup.htf_confirmed = True
-                else:
-                    setup.htf_confirmed = False
+                from .confluence import compute_live_htf_trend
+                htf_trend, htf_confirmed, is_above_sma50 = compute_live_htf_trend(
+                    daily_df["Close"].to_numpy(dtype=float), direction=target_dir
+                )
+                setup.is_above_daily_sma50 = is_above_sma50
+                setup.htf_trend = htf_trend
+                setup.htf_confirmed = htf_confirmed
             else:
                 setup.htf_data_status = "FAILED"
                 setup.provisional_data_incomplete = True
@@ -938,40 +919,21 @@ class MultiSymbolScanner:
             
             proxy_df = get_cached_proxy(cache_key, proxy, period, interval)
             
-            # Relative Strength without backward-filling future data
+            # Relative Strength without backward-filling future data (shared Phase 2 function)
             if proxy_df is not None and not proxy_df.empty and len(df) > 20 and len(proxy_df) > 20:
                 if setup.sector_data_status != "STALE":
                     setup.sector_data_status = "OK"
-                stock_tail = df['Close'].iloc[-20:]
-                proxy_aligned = proxy_df['Close'].reindex(stock_tail.index).ffill()
-                
-                # Drop leading NaNs if proxy history started after stock_tail (NO bfill!)
-                valid_idx = proxy_aligned.dropna().index
-                if len(valid_idx) >= 10:
-                    proxy_aligned = proxy_aligned.loc[valid_idx]
-                    stock_aligned = stock_tail.loc[valid_idx]
-                    
-                    if proxy_aligned.iloc[0] > 0 and stock_aligned.iloc[0] > 0:
-                        stock_returns = stock_aligned / stock_aligned.iloc[0]
-                        proxy_returns = proxy_aligned / proxy_aligned.iloc[0]
-                        
-                        rs_delta = (stock_returns.iloc[-1] - proxy_returns.iloc[-1]) * 100.0
-                        setup.sector_rs_pct = round(rs_delta, 2)
-                        
-                        # Symmetric RS evaluation
-                        if target_dir == 1 and stock_returns.iloc[-1] > proxy_returns.iloc[-1]:
-                            score += 1
-                        elif target_dir == -1 and stock_returns.iloc[-1] < proxy_returns.iloc[-1]:
-                            score += 1
-
-                        # Step 3: RS Momentum Slope (Linear regression slope over trailing bars)
-                        rs_ratio = (stock_returns / proxy_returns.replace(0, np.nan)).dropna()
-                        if len(rs_ratio) >= 3:
-                            tail = rs_ratio.iloc[-min(len(rs_ratio), 5):]
-                            x = np.arange(len(tail))
-                            slope, _ = np.polyfit(x, tail.values, 1)
-                            setup.rs_slope = round(float(slope * 100.0), 2)
-                            setup.rs_trend = "↗" if setup.rs_slope > 0.05 else ("↘" if setup.rs_slope < -0.05 else "→")
+                from .confluence import compute_live_rs_20bar
+                rs_delta, rs_slope, rs_trend = compute_live_rs_20bar(df["Close"], proxy_df["Close"])
+                if rs_delta is not None:
+                    setup.sector_rs_pct = rs_delta
+                    if target_dir == 1 and rs_delta > 0:
+                        score += 1
+                    elif target_dir == -1 and rs_delta < 0:
+                        score += 1
+                    if rs_slope is not None:
+                        setup.rs_slope = rs_slope
+                        setup.rs_trend = rs_trend
             else:
                 setup.sector_data_status = "FAILED"
                 setup.provisional_data_incomplete = True

@@ -110,14 +110,17 @@ def run_market_eod(
         queued = ledger.queue_eod_signals(candidates[: cfg.max_active_trades], cfg)
         logger.info(f"[{cfg.market}] Swing candidates={len(candidates)} | Newly queued for next Open={len(queued)}")
 
-    # 3b. Arm coiled Daily 55-Day High leaders for live intraday Alpaca/Upstox tripwire alerts
+    # 3b. Arm coiled Daily 55-Day High leaders + backfill Phase 4 tripwire next-day outcomes
     try:
-        from fast_trigger.tripwire import save_daily_armed_candidates
+        from fast_trigger.tripwire import backfill_tripwire_outcomes, save_daily_armed_candidates
         _, daily_armed = build_daily_pivot_armed_candidates(frames, cfg, lookback=55, max_below_pivot_pct=5.0, min_rs60_pct=0.0)
         n_daily_armed = save_daily_armed_candidates(cfg.market, daily_armed, as_of_date=regime.get("as_of_date") or str(datetime.now(timezone.utc).date()))
         logger.info(f"[{cfg.market}] 🎯 Armed {n_daily_armed} Daily 55D High breakout tripwire(s) for next session.")
+        n_bf = backfill_tripwire_outcomes("data/fast_trigger/tripwire_events.jsonl", frames)
+        if n_bf:
+            logger.info(f"[{cfg.market}] 📝 Backfilled Phase 4 outcomes for {n_bf} logged tripwire event(s).")
     except Exception as _arm_err:
-        logger.warning(f"[{cfg.market}] Daily 55D tripwire arming skipped: {_arm_err}")
+        logger.warning(f"[{cfg.market}] Daily 55D tripwire arming/backfill skipped: {_arm_err}")
 
     # 4. Evaluate Monthly Core (`S5`) when rebalance is due (or forced)
     as_of = regime.get("as_of_date") or str(datetime.now(timezone.utc).date())

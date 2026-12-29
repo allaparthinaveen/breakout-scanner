@@ -126,6 +126,17 @@ class TripwireEvent:
     vwap: Optional[float] = None
     context_summary: str = ""
     source_timeframe: str = "1H_VCP"   # "1H_VCP" or "DAILY_55D"
+    # Phase 4 forward-audit fields (logged for ALL triggers, including score < 70!)
+    alert_sent: bool = False
+    minutes_to_close: Optional[int] = None
+    factor_htf_confirmed: Optional[bool] = None
+    factor_sector_rs_pct: Optional[float] = None
+    factor_rs_trend: Optional[str] = None
+    factor_risk_pct: Optional[float] = None
+    factor_vdu_ratio: Optional[float] = None
+    factor_pierced_count: Optional[int] = None
+    next_day_open: Optional[float] = None
+    outcome_r_after_costs: Optional[float] = None
 
 
 def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -> str:
@@ -499,25 +510,25 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
 
     if ev.source_timeframe == "DAILY_55D":
         lines = [
-            f"🏆 <b>DAILY 55D LIVE BREAKOUT — {ev.symbol}</b> ({ev.market})",
+            f"🏆 <b>LIVE BREAKOUT TRIPWIRE [DAILY_55D] — {ev.symbol}</b> ({ev.market})",
             f"<i>{ts_line} · {ev.provider}</i>",
             "━━━━━━━━━━━━━━━━━━━━",
             f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above 55d High)",
             f"• <b>55-Day Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
             f"• <b>Initial Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}% · 2.5×ATR)",
             "• <b>Exit Plan:</b> <b>Uncapped 20-Day Low Trail</b> <i>(NO 2R cap — let winners run!)</i>",
-            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Strength:</b> {ev.score:.0f}/100",
+            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>DAILY_55D Rank:</b> {ev.score:.0f}/100",
         ]
     else:
         lines = [
-            f"⚡ <b>LIVE BREAKOUT TRIPWIRE — {ev.symbol}</b> ({ev.market})",
+            f"⚡ <b>LIVE BREAKOUT TRIPWIRE [1H_VCP] — {ev.symbol}</b> ({ev.market})",
             f"<i>{ts_line} · {ev.provider}</i>",
             "━━━━━━━━━━━━━━━━━━━━",
             f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b> above pivot)",
             f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
             f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
             f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
-            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>Calibrated Score:</b> {ev.score:.0f}/100",
+            f"• <b>Held Above Pivot:</b> {ev.confirm_ticks} consecutive checks | <b>1H_VCP Score:</b> {ev.score:.0f}/100",
         ]
     if vol_vwap_parts:
         lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")
@@ -560,6 +571,77 @@ def dispatch_tripwire_telegram(message: str, env_path: Optional[str] = None) -> 
             ok = False
             logger.error(f"[tripwire] Telegram dispatch error: {type(exc).__name__}")
     return ok
+
+
+def _minutes_to_session_close(now_dt: datetime, market: str) -> Optional[int]:
+    from zoneinfo import ZoneInfo
+    try:
+        dt = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=timezone.utc)
+        if market == "NSE":
+            loc = dt.astimezone(ZoneInfo("Asia/Kolkata"))
+            close_dt = loc.replace(hour=15, minute=30, second=0, microsecond=0)
+        elif market == "US":
+            loc = dt.astimezone(ZoneInfo("America/New_York"))
+            close_dt = loc.replace(hour=16, minute=0, second=0, microsecond=0)
+        else:
+            return None
+        return max(0, int((close_dt - loc).total_seconds() // 60))
+    except Exception:
+        return None
+
+
+def backfill_tripwire_outcomes(
+    events_path: str,
+    daily_frames: Dict[str, Any],
+    slippage_pct_by_market: Optional[Dict[str, float]] = None,
+    comm_pct_by_market: Optional[Dict[str, float]] = None,
+) -> int:
+    """
+    Phase 4 forward-log outcome backfill: populates `next_day_open` and
+    `outcome_r_after_costs` (next-day open exit or stop hit on trigger day)
+    for logged tripwire events in `tripwire_events.jsonl`.
+    """
+    p = Path(events_path)
+    if not p.is_file():
+        return 0
+    slip_map = slippage_pct_by_market or {"US": 0.03, "NSE": 0.04}
+    comm_map = comm_pct_by_market or {"US": 0.005, "NSE": 0.10}
+    lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    updated = 0
+    out_rows = []
+    for ln in lines:
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if obj.get("outcome_r_after_costs") is None:
+            sym = obj.get("symbol")
+            df = daily_frames.get(sym)
+            sess_str = obj.get("session_date")
+            if df is not None and not df.empty and sess_str:
+                idx = df.index.tz_localize(None).normalize() if getattr(df.index, "tz", None) is not None else df.index.normalize()
+                after = df[idx > sess_str]
+                if not after.empty:
+                    nd_open = float(after.iloc[0]["Open"])
+                    mkt = str(obj.get("market", "US")).upper()
+                    slip = slip_map.get(mkt, 0.03) / 100.0
+                    comm = comm_map.get(mkt, 0.05) / 100.0
+                    entry = float(obj["live_price"])
+                    stop = float(obj["structural_stop"])
+                    eff_in = entry * (1.0 + slip)
+                    eff_out = nd_open * (1.0 - slip)
+                    risk_ps = max(eff_in - stop, 1e-6)
+                    r_net = ((eff_out - eff_in) - (entry + nd_open) * comm) / risk_ps
+                    obj["next_day_open"] = round(nd_open, 4)
+                    obj["outcome_r_after_costs"] = round(float(r_net), 3)
+                    updated += 1
+        out_rows.append(json.dumps(obj))
+
+    if updated > 0:
+        tmp = p.with_suffix(".jsonl.tmp")
+        tmp.write_text("\n".join(out_rows) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    return updated
 
 
 class LiveTripwireMonitor:
@@ -615,17 +697,23 @@ class LiveTripwireMonitor:
         provider_label: str,
         now_utc: Optional[datetime] = None,
     ) -> List[TripwireEvent]:
-        """Pure state-machine evaluation of live prices/quotes against armed pivots."""
+        """
+        Pure state-machine evaluation of live prices/quotes against armed pivots.
+        Phase 4 audit rule: logs EVERY confirmed cross to `tripwire_events.jsonl`
+        (INCLUDING score < min_score_to_alert, with alert_sent=False) so forward
+        analysis can verify whether score >= 70 actually outperforms score < 70.
+        Returns only the events that passed `min_score_to_alert` (alertable events).
+        """
         mkt = market.strip().upper()
-        now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        mins_to_close = _minutes_to_session_close(now_dt, mkt)
         fired_now: List[TripwireEvent] = []
 
         for cand in armed:
             tf_tag = getattr(cand, "source_timeframe", "1H_VCP") or "1H_VCP"
             key = (mkt, cand.session_date, cand.symbol, tf_tag)
             if key in self._fired_keys:
-                continue
-            if cand.score < self.cfg.min_score_to_alert:
                 continue
             raw_q = prices.get(cand.symbol)
             if isinstance(raw_q, LiveQuote):
@@ -653,6 +741,8 @@ class LiveTripwireMonitor:
                 if cnt >= self.cfg.confirm_ticks:
                     risk_ps = max(px - cand.structural_stop, 1e-6)
                     risk_pct = (risk_ps / px) * 100.0
+                    passes_score = cand.score >= self.cfg.min_score_to_alert
+                    should_send = bool(passes_score and self.cfg.telegram_enabled)
                     ev = TripwireEvent(
                         market=mkt,
                         session_date=cand.session_date,
@@ -674,13 +764,23 @@ class LiveTripwireMonitor:
                         vwap=round(vwap, 4) if vwap is not None else None,
                         context_summary=getattr(cand, "context_summary", "") or "",
                         source_timeframe=tf_tag,
+                        alert_sent=should_send,
+                        minutes_to_close=mins_to_close,
+                        factor_htf_confirmed=getattr(cand, "factor_htf_confirmed", None),
+                        factor_sector_rs_pct=getattr(cand, "factor_sector_rs_pct", None),
+                        factor_rs_trend=getattr(cand, "factor_rs_trend", None),
+                        factor_risk_pct=getattr(cand, "factor_risk_pct", round(risk_pct, 2)),
+                        factor_vdu_ratio=getattr(cand, "factor_vdu_ratio", None),
+                        factor_pierced_count=getattr(cand, "factor_pierced_count", None),
                     )
                     self._fired_keys.add(key)
+                    # Log EVERY confirmed cross (including score < 70 with alert_sent=False)
                     self._append_event(ev)
-                    fired_now.append(ev)
 
-                    if self.cfg.telegram_enabled:
-                        self.telegram_sender(format_tripwire_telegram_html(ev))
+                    if passes_score:
+                        fired_now.append(ev)
+                        if should_send:
+                            self.telegram_sender(format_tripwire_telegram_html(ev))
             else:
                 # Below pivot or below min push cushion -> reset anti-wick streak
                 self._tick_counts[key] = 0

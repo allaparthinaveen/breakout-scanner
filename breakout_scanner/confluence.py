@@ -9,11 +9,111 @@ Pure quantitative context functions evaluating:
 
 import time
 import datetime
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Optional, Dict, Any, Sequence
 import numpy as np
 import pandas as pd
 
 from .models import Setup, State
+
+
+def compute_live_htf_trend(
+    daily_closes: Sequence[float],
+    direction: int = 1,
+) -> Tuple[int, bool, bool]:
+    """
+    Single shared HTF 1D trend function used by BOTH live `scanner.py` AND
+    `research/calibrate_tripwire_score.py` (Phase 2: zero train-serve skew).
+
+    Matches exact live rule (`scanner.py`):
+      - Requires >= 55 daily close bars.
+      - `sma50_curr = rolling(50).mean().iloc[-1]`
+      - `sma50_prev5 = rolling(50).mean().iloc[-5]`
+      - Bull (+1): `daily_close > sma50_curr` AND `sma50_curr > sma50_prev5`
+      - Bear (-1): `daily_close < sma50_curr` AND `sma50_curr < sma50_prev5`
+      - Otherwise Neutral (0)
+    Returns `(htf_trend, htf_confirmed, is_above_daily_sma50)`.
+    """
+    arr = np.asarray(daily_closes, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if len(arr) < 55:
+        return 0, False, False
+    sma50_curr = float(np.mean(arr[-50:]))
+    sma50_prev5 = float(np.mean(arr[-54:-4]))
+    daily_close = float(arr[-1])
+    is_above = bool(daily_close > sma50_curr)
+    if daily_close > sma50_curr and sma50_curr > sma50_prev5:
+        htf_trend = 1
+    elif daily_close < sma50_curr and sma50_curr < sma50_prev5:
+        htf_trend = -1
+    else:
+        htf_trend = 0
+    htf_confirmed = (direction == 1 and htf_trend == 1) or (direction == -1 and htf_trend == -1)
+    return htf_trend, htf_confirmed, is_above
+
+
+def compute_live_rs_20bar(
+    stock_1h_closes: Any,
+    proxy_1h_closes: Any,
+) -> Tuple[Optional[float], Optional[float], str]:
+    """
+    Single shared 20-bar (1H) relative strength function used by BOTH live `scanner.py`
+    AND `research/calibrate_tripwire_score.py` (Phase 2: zero train-serve skew).
+
+    Matches exact live rule (`scanner.py`):
+      - Aligns proxy onto the stock's trailing 20 1H bars via forward-fill only (NO bfill).
+      - Requires >= 10 valid aligned positive points.
+      - `rs_delta = round((stock_ret[-1] - proxy_ret[-1]) * 100.0, 2)`
+      - `rs_slope = round(polyfit_slope(last <=5 bars of stock_ret/proxy_ret) * 100.0, 2)`
+      - `rs_trend = '↗' if rs_slope > 0.05 else ('↘' if rs_slope < -0.05 else '→')`
+    Returns `(sector_rs_pct, rs_slope, rs_trend)`.
+    """
+    if isinstance(stock_1h_closes, pd.Series) and isinstance(proxy_1h_closes, pd.Series):
+        if len(stock_1h_closes) <= 20 or len(proxy_1h_closes) <= 20:
+            return None, None, ""
+        stock_tail = stock_1h_closes.iloc[-20:]
+        proxy_aligned = proxy_1h_closes.reindex(stock_tail.index).ffill()
+        valid_idx = proxy_aligned.dropna().index
+        if len(valid_idx) < 10:
+            return None, None, ""
+        s_v = stock_tail.loc[valid_idx].to_numpy(dtype=float)
+        p_v = proxy_aligned.loc[valid_idx].to_numpy(dtype=float)
+    else:
+        s = np.asarray(stock_1h_closes, dtype=float)
+        p = np.asarray(proxy_1h_closes, dtype=float)
+        m = min(len(s), len(p), 20)
+        if m < 10:
+            return None, None, ""
+        s_tail = s[-m:]
+        p_tail = p[-m:]
+        valid = np.isfinite(s_tail) & np.isfinite(p_tail) & (s_tail > 0) & (p_tail > 0)
+        if int(np.sum(valid)) < 10:
+            return None, None, ""
+        s_v = s_tail[valid]
+        p_v = p_tail[valid]
+
+    valid = np.isfinite(s_v) & np.isfinite(p_v) & (s_v > 0) & (p_v > 0)
+    if int(np.sum(valid)) < 10:
+        return None, None, ""
+    s_v = s_v[valid]
+    p_v = p_v[valid]
+    if s_v[0] <= 0 or p_v[0] <= 0:
+        return None, None, ""
+
+    s_ret = s_v / s_v[0]
+    p_ret = p_v / p_v[0]
+    rs_delta = round(float((s_ret[-1] - p_ret[-1]) * 100.0), 2)
+
+    rs_ratio = s_ret / p_ret
+    rs_ratio = rs_ratio[np.isfinite(rs_ratio)]
+    rs_slope: Optional[float] = None
+    rs_trend = ""
+    if len(rs_ratio) >= 3:
+        tail = rs_ratio[-min(len(rs_ratio), 5):]
+        x = np.arange(len(tail), dtype=float)
+        slope = float(np.polyfit(x, tail, 1)[0])
+        rs_slope = round(slope * 100.0, 2)
+        rs_trend = "↗" if rs_slope > 0.05 else ("↘" if rs_slope < -0.05 else "→")
+    return rs_delta, rs_slope, rs_trend
 
 
 def is_non_equity_symbol(symbol: str) -> bool:

@@ -79,7 +79,7 @@ def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
     assert evs[0].symbol == "DIS"
     assert evs[0].live_price == 134.35
     assert len(sent_msgs) == 1
-    assert "LIVE BREAKOUT TRIPWIRE — DIS" in sent_msgs[0]
+    assert "LIVE BREAKOUT TRIPWIRE [1H_VCP] — DIS" in sent_msgs[0]
 
     # Tick 5 higher -> strictly DEDUPED (no repeat Telegram!)
     assert mon.evaluate_prices("US", [cand], {"DIS": 135.00}, "Alpaca Live (IEX)") == []
@@ -384,8 +384,110 @@ def test_daily_55d_pivot_arming_and_gold_banner_live_trigger(tmp_path: Path, mon
     res = mon.poll_market_once("NSE", now_utc=dt_next)
     assert res["fired"] == 1
     assert len(sent) == 1
-    assert "DAILY 55D LIVE BREAKOUT — GLENMARK.NS" in sent[0]
+    assert "LIVE BREAKOUT TRIPWIRE [DAILY_55D] — GLENMARK.NS" in sent[0]
     assert "Uncapped 20-Day Low Trail" in sent[0]
+
+
+def test_shared_live_htf_trend_and_rs_20bar() -> None:
+    import numpy as np
+    from breakout_scanner.confluence import compute_live_htf_trend, compute_live_rs_20bar
+
+    # Rising 60-day uptrend -> Close > SMA50 and SMA50[-1] > SMA50[-5]
+    up = np.linspace(100.0, 150.0, 60)
+    trend, conf, above = compute_live_htf_trend(up, direction=1)
+    assert (trend, conf, above) == (1, True, True)
+
+    # Flat/falling SMA50 even if last close pops slightly above -> NOT confirmed
+    down = np.linspace(150.0, 100.0, 59).tolist() + [125.0]
+    trend2, conf2, _ = compute_live_htf_trend(down, direction=1)
+    assert conf2 is False
+    assert trend2 == 0
+
+    # 20-bar 1H RS: stock +10%, proxy +2% -> rs_delta == +8.0%, positive slope ↗
+    stock_1h = np.linspace(100.0, 110.0, 25)
+    proxy_1h = np.linspace(100.0, 102.0, 25)
+    rs_delta, rs_slope, rs_trend = compute_live_rs_20bar(stock_1h, proxy_1h)
+    assert rs_delta is not None and rs_delta > 5.0
+    assert rs_slope is not None and rs_slope > 0.05
+    assert rs_trend == "↗"
+
+
+def test_phase4_logs_below_70_with_all_factors_and_backfills_outcomes(tmp_path: Path) -> None:
+    import pandas as pd
+    from datetime import datetime, timezone
+    from fast_trigger.tripwire import LiveQuote, backfill_tripwire_outcomes
+
+    low_setup = SimpleNamespace(
+        symbol="WEAK.NS",
+        state=SimpleNamespace(value="CONTRACTION"),
+        current_price=199.0,
+        entry=None,
+        breakout_level=None,
+        resistance=200.0,
+        support=198.2,   # Tight ~1% stop -> low stop-room score
+        stop=None,
+        atr=1.2,
+        htf_confirmed=False,
+        htf_trend=0,
+        htf_4h_confirmed=False,
+        sector_rs_pct=-2.5,
+        rs_trend="↘",
+        vdu_ratio=0.55,
+        failed_breakouts_in_base=0,
+    )
+    armed = build_armed_candidates([low_setup], "2026-12-28", market="NSE")
+    assert len(armed) == 1
+    assert armed[0].score < 70.0  # Below live alert threshold
+
+    sent = []
+    cfg = TripwireConfig(
+        enabled=True, telegram_enabled=True, confirm_ticks=1,
+        min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
+        data_dir=str(tmp_path),
+    )
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+    now_ist_1130 = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)  # 11:30 IST -> 240 mins to 15:30 close
+    evs = mon.evaluate_prices(
+        "NSE",
+        armed,
+        {"WEAK.NS": LiveQuote(price=armed[0].pivot * 1.003, volume=300_000, vwap=199.5)},
+        provider_label="Upstox Live NSE",
+        now_utc=now_ist_1130,
+    )
+    # Below-70 must NOT alert Telegram or return in alerted events...
+    assert evs == []
+    assert sent == []
+    # ...BUT MUST be logged to tripwire_events.jsonl with alert_sent=False + all 5 factors + minutes_to_close!
+    events_file = tmp_path / "tripwire_events.jsonl"
+    rows = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["symbol"] == "WEAK.NS"
+    assert r["alert_sent"] is False
+    assert r["source_timeframe"] == "1H_VCP"
+    assert r["minutes_to_close"] == 240
+    assert r["factor_htf_confirmed"] is False
+    assert r["factor_sector_rs_pct"] == -2.5
+    assert r["factor_vdu_ratio"] == 0.55
+    assert r["factor_pierced_count"] == 0
+    assert r["factor_risk_pct"] is not None
+
+    # Verify nightly backfill populates next_day_open and outcome_r_after_costs
+    daily_df = pd.DataFrame(
+        {
+            "Open": [200.0, 202.0, 205.0, 208.0],
+            "High": [202.0, 206.0, 209.0, 212.0],
+            "Low": [199.0, 201.0, 204.0, 207.0],
+            "Close": [201.5, 205.0, 208.0, 211.0],
+        },
+        index=pd.to_datetime(["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]),
+    )
+    updated = backfill_tripwire_outcomes(str(events_file), {"WEAK.NS": daily_df})
+    assert updated == 1
+    r2 = json.loads(events_file.read_text(encoding="utf-8").splitlines()[0])
+    assert r2["next_day_open"] == 202.0
+    assert r2["outcome_r_after_costs"] is not None
+    assert r2["outcome_r_after_costs"] > 0.0
 
 
 

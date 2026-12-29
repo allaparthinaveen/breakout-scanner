@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import json
 import os
 
@@ -30,20 +30,53 @@ class ArmedCandidate:
     distance_atr: Optional[float] = None
     context_summary: str = ""
     source_timeframe: str = "1H_VCP"   # "1H_VCP" or "DAILY_55D"
+    # Raw 5 factor values preserved for Phase 4 forward audit logging
+    factor_htf_confirmed: Optional[bool] = None
+    factor_sector_rs_pct: Optional[float] = None
+    factor_rs_trend: Optional[str] = None
+    factor_risk_pct: Optional[float] = None
+    factor_vdu_ratio: Optional[float] = None
+    factor_pierced_count: Optional[int] = None
+
+
+from breakout_scanner.confluence import (
+    compute_live_htf_trend,
+    compute_live_rs_20bar,
+)
+
+
+def extract_tripwire_factors(setup: Any, pivot: float, stop: float) -> Dict[str, Any]:
+    """Extracts the exact 5 raw factor inputs used by `compute_calibrated_tripwire_score`."""
+    htf_ok = bool(getattr(setup, "htf_confirmed", False)) or getattr(setup, "htf_trend", 0) == 1
+    sec_rs_raw = getattr(setup, "sector_rs_pct", None)
+    sec_rs = round(float(sec_rs_raw), 2) if sec_rs_raw is not None else None
+    rs_trend = getattr(setup, "rs_trend", None)
+    risk_pct = round(((pivot - stop) / pivot * 100.0), 2) if (pivot > 0 and stop > 0 and stop < pivot) else 0.0
+    vdu_raw = getattr(setup, "vdu_ratio", None)
+    vdu = round(float(vdu_raw), 3) if vdu_raw is not None else None
+    pierced = int(getattr(setup, "failed_breakouts_in_base", 0) or 0)
+    return {
+        "factor_htf_confirmed": htf_ok,
+        "factor_sector_rs_pct": sec_rs,
+        "factor_rs_trend": str(rs_trend) if rs_trend else None,
+        "factor_risk_pct": risk_pct,
+        "factor_vdu_ratio": vdu,
+        "factor_pierced_count": pierced,
+    }
 
 
 def compute_calibrated_tripwire_score(setup: Any, pivot: float, stop: float) -> float:
     """
-    Out-of-sample calibrated 0-100 Tripwire Quality Score verified across 12,961
-    real US (6,754) + NSE (6,207) 1H pivot-cross events (2Y, Year-1 vs Year-2 OOS).
-
-    Replaces the inverted legacy 1H CONTRACTION score (where 90+ underperformed <70
-    by -0.33R due to rewarding <=1.2% hair-trigger stops & dead VDU <=0.70):
-      1. Daily Macro Trend (htf_confirmed / 1D > 50 SMA):         25 pts (or 10 pts if 4H only)
+    Frozen 0-100 1H_VCP Tripwire Score (weights and thresholds frozen per review protocol).
+    Evaluated end-to-end by `research/calibrate_tripwire_score.py`:
+      1. Daily Macro Trend (htf_confirmed / 1D > 50 SMA rising):  25 pts (or 10 pts if 4H only)
       2. Relative Strength (sector_rs_pct > 0 / rs_trend == '↗'): 20 pts
-      3. Stop Room (risk_pct >= 2.0% -> 20, 1.2-2.0% -> 12, <=1.2% -> 0): 20 pts
-      4. Active Volume (vdu_ratio > 0.85 -> 15, >0.70 -> 8, <=0.70 -> 0): 15 pts
-      5. Tested Resistance (failed_breakouts_in_base >=2 -> 20, 1 -> 12): 20 pts
+      3. Stop Room (risk_pct >= 2.0% -> 20, 1.2-2.0% -> 12):      20 pts
+      4. Base Volume Ratio (Tight5/Base20 vdu_ratio > 0.85 -> 15,
+         > 0.70 -> 8, <= 0.70 -> 0; higher ratio = non-collapsing
+         base volume rather than deep dry-up):                    15 pts
+      5. Tested Resistance (failed_breakouts_in_base >=2 -> 20,
+         1 -> 12):                                                20 pts
     """
     pts = 0.0
 
@@ -61,21 +94,20 @@ def compute_calibrated_tripwire_score(setup: Any, pivot: float, stop: float) -> 
     elif sec_rs is not None and float(sec_rs) >= -1.0:
         pts += 8.0
 
-    # 3. Stop Room — penalizes hair-trigger <=1.2% stops that get wicked out (20 pts)
+    # 3. Stop Room — penalizes hair-trigger <=1.2% stops (20 pts)
     risk_pct = ((pivot - stop) / pivot * 100.0) if (pivot > 0 and stop > 0 and stop < pivot) else 0.0
     if risk_pct >= 2.0:
         pts += 20.0
     elif risk_pct >= 1.2:
         pts += 12.0
 
-    # 4. Active Intraday Volume — penalizes dead <=0.70 lunch-hour VDU (15 pts)
+    # 4. Base Volume Ratio (Tight5/Base20 vdu_ratio; non-collapsing base volume, 15 pts)
     vdu = getattr(setup, "vdu_ratio", None)
     if vdu is not None and float(vdu) > 0.85:
         pts += 15.0
     elif vdu is not None and float(vdu) > 0.70:
         pts += 8.0
     elif vdu is None:
-        # Neutral partial credit if vdu not populated on mock/caller
         pts += 8.0
 
     # 5. Tested Resistance — absorbed overhead supply (20 pts)
@@ -214,6 +246,7 @@ def build_armed_candidates(
             getattr(s, attr, None) is not None
             for attr in ("htf_confirmed", "vdu_ratio", "failed_breakouts_in_base", "sector_rs_pct")
         )
+        factors = extract_tripwire_factors(s, pivot=float(pivot), stop=float(stop))
         if has_rich_attrs:
             score = compute_calibrated_tripwire_score(s, pivot=float(pivot), stop=float(stop))
         else:
@@ -231,6 +264,7 @@ def build_armed_candidates(
                 state_at_arm=state_val or "CONTRACTION",
                 distance_atr=dist_atr,
                 context_summary=context_summary,
+                **factors,
             )
         )
         seen.add(sym)
