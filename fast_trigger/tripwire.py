@@ -519,72 +519,107 @@ def _format_event_timestamps(triggered_at_utc: str, market: str) -> str:
 def _format_hold_duration(hold_seconds: int, confirm_ticks: int) -> str:
     if hold_seconds >= 60:
         mins, secs = divmod(int(hold_seconds), 60)
-        return f"{mins}m {secs:02d}s ({confirm_ticks} checks)"
+        return f"{mins}m {secs:02d}s hold ({confirm_ticks} checks)"
     if hold_seconds > 0:
-        return f"{int(hold_seconds)}s ({confirm_ticks} checks)"
-    return f"{confirm_ticks} consecutive checks"
+        return f"{int(hold_seconds)}s hold ({confirm_ticks} checks)"
+    return f"{confirm_ticks} checks"
+
+
+def _split_rs_and_trend(context_summary: str) -> Tuple[Optional[str], Optional[str]]:
+    """Splits `context_summary` into clean (relative_strength, trend) lines for the Telegram card."""
+    if not context_summary:
+        return None, None
+    parts = [p.strip() for p in context_summary.split("·") if p.strip()]
+    rs_parts: List[str] = []
+    trend_parts: List[str] = []
+    for p in parts:
+        cleaned = p.replace("⭐⭐", "").replace("⭐", "").strip()
+        if cleaned.startswith("RS60") or "(" in cleaned and "%" in cleaned:
+            rs_parts.append(cleaned)
+        else:
+            trend_parts.append(cleaned.replace(" > ", " above "))
+    rs_str = " · ".join(rs_parts) if rs_parts else None
+    tr_str = " · ".join(trend_parts) if trend_parts else None
+    return rs_str, tr_str
 
 
 def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
+    import html as _html
+
     cur = "₹" if ev.market == "NSE" else "$"
     ts_line = _format_event_timestamps(ev.triggered_at_utc, ev.market)
-
     is_partial_iex = (ev.market == "US" and "IEX" in (ev.provider or "").upper())
-    vol_vwap_parts: List[str] = []
-    if ev.day_volume is not None and ev.day_volume > 0:
-        if is_partial_iex:
-            vol_vwap_parts.append(f"IEX Vol <code>{_format_volume_short(ev.day_volume)}</code> <i>(partial feed)</i>")
-        else:
-            vol_vwap_parts.append(f"Day Vol <code>{_format_volume_short(ev.day_volume)}</code>")
-    if ev.vwap is not None and ev.vwap > 0:
-        vwap_lbl = "IEX VWAP" if is_partial_iex else "VWAP"
-        if ev.live_price >= ev.vwap:
-            vol_vwap_parts.append(f"Above {vwap_lbl} <code>{cur}{ev.vwap:.2f}</code> ✅")
-        else:
-            vol_vwap_parts.append(f"Below {vwap_lbl} <code>{cur}{ev.vwap:.2f}</code> ⚠️")
 
     ext_atr_val = ev.extension_atr
     if ext_atr_val is None and ev.atr and ev.atr > 0:
         ext_atr_val = round((ev.live_price - ev.pivot) / ev.atr, 2)
-    ext_atr_str = f" · {ext_atr_val:.2f}×ATR" if ext_atr_val is not None else ""
+    ext_atr_str = f"+{ext_atr_val:.2f} × ATR" if ext_atr_val is not None else "n/a"
 
-    size_pct = ev.max_size_pct_at_1pct_risk
-    if size_pct is None and ev.risk_pct and ev.risk_pct > 0:
-        size_pct = round(min(20.0, 100.0 / ev.risk_pct), 1)
+    raw_alloc_pct = (100.0 / ev.risk_pct) if (ev.risk_pct and ev.risk_pct > 0) else None
+    if raw_alloc_pct is not None:
+        if raw_alloc_pct > 20.0:
+            alloc_str = "20.00% (cap)"
+        else:
+            alloc_str = f"{raw_alloc_pct:.2f}%"
+    else:
+        alloc_str = "n/a"
+
+    rs_str, trend_str = _split_rs_and_trend(ev.context_summary)
     hold_str = _format_hold_duration(getattr(ev, "hold_seconds", 0) or 0, ev.confirm_ticks)
 
+    # Top aligned metrics block
+    pivot_label = "55-day pivot" if ev.source_timeframe == "DAILY_55D" else "Breakout pivot"
+    metric_rows = [
+        ("Live price", f"{cur}{ev.live_price:.2f} (+{ev.extension_pct:.2f}%)"),
+        (pivot_label, f"{cur}{ev.pivot:.2f}"),
+        ("ATR extension", ext_atr_str),
+    ]
+    if rs_str:
+        metric_rows.append(("Rel. strength", rs_str))
+    metrics_pre = "\n".join(f"{k:<15s}{_html.escape(v)}" for k, v in metric_rows)
+
+    # Confirmation bullets
+    conf_lines: List[str] = [f"• Above pivot: {_html.escape(hold_str)} ✅"]
+    if ev.vwap is not None and ev.vwap > 0:
+        vwap_tag = " (IEX)" if is_partial_iex else ""
+        if ev.live_price >= ev.vwap:
+            conf_lines.append(f"• VWAP: Above <code>{cur}{ev.vwap:.2f}</code>{vwap_tag} ✅ PASS")
+        else:
+            conf_lines.append(f"• VWAP: Below <code>{cur}{ev.vwap:.2f}</code>{vwap_tag} ⚠️")
+    if ev.day_volume is not None and ev.day_volume > 0:
+        vol_src = "IEX partial" if is_partial_iex else ("NSE exchange" if ev.market == "NSE" else "Consolidated")
+        conf_lines.append(f"• Volume: {vol_src} — <code>{_format_volume_short(ev.day_volume)}</code>")
+    if trend_str:
+        conf_lines.append(f"• Trend: {_html.escape(trend_str)}")
+
+    # Risk management table
     if ev.source_timeframe == "DAILY_55D":
-        size_note = f"max <code>{size_pct:.1f}%</code> of account <i>(wide trend stop — size down)</i>" if size_pct is not None else "size to stop"
-        lines = [
-            f"🏆 <b>LIVE BREAKOUT TRIPWIRE [DAILY_55D] — {ev.symbol}</b> ({ev.market})",
-            f"<i>{ts_line} · {ev.provider}</i>",
-            "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b>{ext_atr_str} above 55d High)",
-            f"• <b>55-Day Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
-            f"• <b>Initial Stop:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}% · 2.5×ATR)",
-            f"• <b>Sizing @ 1% Risk:</b> {size_note}",
-            "• <b>Exit Plan:</b> <b>Uncapped 20-Day Low Trail</b> <i>(multi-week swing — not intraday)</i>",
-            f"• <b>Accepted Above Pivot:</b> {hold_str}",
-        ]
+        icon = "🏆"
+        title = f"DAILY_55D BREAKOUT — {_html.escape(ev.symbol)}"
+        stop_dist = f"{ev.risk_pct:.2f}% (2.5×ATR)"
+        exit_str = "20-day low trailing"
     else:
-        size_note = f"max <code>{size_pct:.1f}%</code> of account" if size_pct is not None else "size to stop"
-        lines = [
-            f"⚡ <b>LIVE BREAKOUT TRIPWIRE [1H_VCP] — {ev.symbol}</b> ({ev.market})",
-            f"<i>{ts_line} · {ev.provider}</i>",
-            "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>Live Price:</b> <code>{cur}{ev.live_price:.2f}</code> (<b>+{ev.extension_pct:.2f}%</b>{ext_atr_str} above pivot)",
-            f"• <b>Breakout Pivot:</b> <code>{cur}{ev.pivot:.2f}</code>",
-            f"• <b>Stop Loss:</b> <code>{cur}{ev.structural_stop:.2f}</code> (-{ev.risk_pct:.2f}%)",
-            f"• <b>Sizing @ 1% Risk:</b> {size_note}",
-            f"• <b>Ref Targets:</b> TP1 <code>{cur}{ev.tp1_ref:.2f}</code> · TP2 <code>{cur}{ev.tp2_ref:.2f}</code>",
-            f"• <b>Accepted Above Pivot:</b> {hold_str} | <b>Setup Score:</b> {ev.score:.0f}/100 <i>(not probability)</i>",
-        ]
-    if vol_vwap_parts:
-        lines.append(f"• <b>Live Flow:</b> {' · '.join(vol_vwap_parts)}")
-    if ev.context_summary:
-        lines.append(f"• <b>Context:</b> {ev.context_summary}")
-    lines.append("<i>⚠️ Chart-watch alert only — verify consolidated volume, chart &amp; earnings before sizing.</i>")
-    return "\n".join(lines)
+        icon = "⚡"
+        title = f"1H_VCP BREAKOUT — {_html.escape(ev.symbol)}"
+        stop_dist = f"{ev.risk_pct:.2f}%"
+        exit_str = f"TP1 {cur}{ev.tp1_ref:.2f} / TP2 {cur}{ev.tp2_ref:.2f}"
+
+    risk_rows = [
+        ("Initial stop", f"{cur}{ev.structural_stop:.2f}"),
+        ("Stop distance", stop_dist),
+        ("Max alloc @ 1% risk", alloc_str),
+        ("Exit", exit_str),
+    ]
+    risk_pre = "\n".join(f"{k:<21s}{_html.escape(v)}" for k, v in risk_rows)
+
+    sections = [
+        f"{icon} <b>{title}</b>  <code>[WATCH]</code>\n<i>{_html.escape(ts_line)} · {_html.escape(ev.provider)}</i>",
+        f"<pre>{metrics_pre}</pre>",
+        "<b>Confirmation</b>\n" + "\n".join(conf_lines),
+        f"<b>Risk management</b>\n<pre>{risk_pre}</pre>",
+        "<i>Early breakout detection. Verify market-wide volume and chart before execution.</i>",
+    ]
+    return "\n\n".join(sections)
 
 
 def dispatch_tripwire_telegram(message: str, env_path: Optional[str] = None) -> bool:

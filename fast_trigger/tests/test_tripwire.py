@@ -81,7 +81,7 @@ def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
     assert evs[0].symbol == "DIS"
     assert evs[0].live_price == 134.35
     assert len(sent_msgs) == 1
-    assert "LIVE BREAKOUT TRIPWIRE [1H_VCP] — DIS" in sent_msgs[0]
+    assert "1H_VCP BREAKOUT — DIS" in sent_msgs[0]
 
     # Tick 5 higher -> strictly DEDUPED (no repeat Telegram!)
     assert mon.evaluate_prices("US", [cand], {"DIS": 135.00}, "Alpaca Live (IEX)") == []
@@ -304,8 +304,8 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
     assert [e.symbol for e in evs] == ["PHOENIXLTD.NS"]
     assert len(sent) == 1
     assert "IST | " in sent[0]
-    assert "Day Vol" in sent[0]
-    assert "Above VWAP" in sent[0]
+    assert "NSE exchange" in sent[0]
+    assert "VWAP: Above" in sent[0]
     assert "Multi-TF (1D+4H)" in sent[0]
 
 
@@ -389,8 +389,8 @@ def test_daily_55d_pivot_arming_and_gold_banner_live_trigger(tmp_path: Path, mon
     res = mon.poll_market_once("NSE", now_utc=dt_next)
     assert res["fired"] == 1
     assert len(sent) == 1
-    assert "LIVE BREAKOUT TRIPWIRE [DAILY_55D] — GLENMARK.NS" in sent[0]
-    assert "Uncapped 20-Day Low Trail" in sent[0]
+    assert "DAILY_55D BREAKOUT — GLENMARK.NS" in sent[0]
+    assert "20-day low trailing" in sent[0]
 
 
 def test_shared_live_htf_trend_and_rs_20bar() -> None:
@@ -533,7 +533,7 @@ def test_1h_vcp_telegram_suppressed_by_default_while_logged_and_daily_55d_still_
     # ONLY DAILY_55D alerts Telegram; 1H_VCP is suppressed even at score=100
     assert [e.symbol for e in evs] == ["MSFT"]
     assert len(sent) == 1
-    assert "LIVE BREAKOUT TRIPWIRE [DAILY_55D] — MSFT" in sent[0]
+    assert "DAILY_55D BREAKOUT — MSFT" in sent[0]
 
     # BOTH are logged in tripwire_events.jsonl with accurate alert_sent flags
     rows = [json.loads(ln) for ln in (tmp_path / "tripwire_events.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -682,14 +682,14 @@ def test_five_alert_hygiene_fixes_iex_label_hold_time_atr_sizing_and_no_rank(tmp
     assert len(sent) == 1
     msg = sent[0]
     # 1. Partial IEX feed labeled honestly (never pretends to be consolidated Day Vol)
-    assert "IEX Vol" in msg and "partial feed" in msg
-    assert "Above IEX VWAP" in msg
+    assert "IEX partial" in msg
+    assert "VWAP: Above" in msg and "(IEX)" in msg and "PASS" in msg
     # 2. Time-based acceptance shown clearly
-    assert "5m 00s" in msg
+    assert "5m 00s hold" in msg
     # 3. ATR-relative extension shown
-    assert "0.10×ATR" in msg
-    # 4. Position sizing for wide stop shown
-    assert "Sizing @ 1% Risk" in msg and "wide trend stop" in msg
+    assert "+0.10 × ATR" in msg
+    # 4. Position sizing for wide stop shown in Risk management block
+    assert "Risk management" in msg and "Max alloc @ 1% risk" in msg
     # 5. Misleading 99/100 conviction badge removed on DAILY_55D!
     assert "99/100" not in msg and "Rank:" not in msg
 
