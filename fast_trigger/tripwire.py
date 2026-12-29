@@ -56,6 +56,7 @@ class LiveQuote:
 class TripwireConfig:
     enabled: bool = False
     telegram_enabled: bool = False
+    allow_1h_vcp_telegram: bool = False   # 1H_VCP is net negative across all score buckets -> log-only by default!
     poll_interval_sec: int = 30
     confirm_ticks: int = 2
     min_extension_pct: float = 0.15       # Filters ₹0.01 / +0.01% micro-kisses
@@ -94,6 +95,7 @@ class TripwireConfig:
         return cls(
             enabled=_bool("FAST_TRIGGER_ENABLED", False),
             telegram_enabled=_bool("FAST_TRIGGER_TELEGRAM_ENABLED", False),
+            allow_1h_vcp_telegram=_bool("FAST_TRIGGER_ALLOW_1H_VCP_TELEGRAM", False),
             poll_interval_sec=poll_s,
             confirm_ticks=ticks,
             min_extension_pct=min_ext,
@@ -135,8 +137,18 @@ class TripwireEvent:
     factor_risk_pct: Optional[float] = None
     factor_vdu_ratio: Optional[float] = None
     factor_pierced_count: Optional[int] = None
+    # Lifecycle & outcome tracking (populated by backfill_tripwire_outcomes)
+    trade_status: str = "OPEN"
+    exit_date: Optional[str] = None
+    exit_price: Optional[float] = None
+    exit_reason: Optional[str] = None
+    current_stop: Optional[float] = None
+    days_held: int = 0
+    unrealized_r_after_costs: Optional[float] = None
     next_day_open: Optional[float] = None
+    next_day_open_r_after_costs: Optional[float] = None
     outcome_r_after_costs: Optional[float] = None
+    outcome_model_version: Optional[str] = None
 
 
 def _read_fresh_env_value(keys: Sequence[str], env_path: Optional[str] = None) -> str:
@@ -590,17 +602,172 @@ def _minutes_to_session_close(now_dt: datetime, market: str) -> Optional[int]:
         return None
 
 
+OUTCOME_MODEL_VERSION = "v2_stop_trail"
+
+
+def _simulate_1h_vcp_daily_exit(
+    df_daily: Any,
+    entry_date: str,
+    entry_price: float,
+    initial_stop: float,
+    slippage_pct: float,
+    commission_pct: float,
+    max_hold_days: int = 5,
+) -> Dict[str, Any]:
+    """
+    Daily-bar stop-checked exit tracker for logged `1H_VCP` events:
+      - Trigger day: checks `Low <= initial_stop` (conservative same-day stop-out).
+      - Subsequent days (up to `max_hold_days` sessions): checks gap/intrabar stop first,
+        then 50% TP1 scale + BE stop, then TP2, else closes at `max_hold_days` close.
+      - Trade stays `OPEN` (`outcome_r_after_costs = None`) until stop/TP2/max_hold hits.
+      - Records `next_day_open` & `next_day_open_r_after_costs` as separate diagnostic fields.
+    """
+    import numpy as np
+    import pandas as pd
+
+    out: Dict[str, Any] = {
+        "trade_status": "OPEN",
+        "exit_date": None,
+        "exit_price": None,
+        "exit_reason": None,
+        "current_stop": round(float(initial_stop), 4),
+        "days_held": 0,
+        "outcome_r_after_costs": None,
+        "unrealized_r_after_costs": None,
+        "next_day_open": None,
+        "next_day_open_r_after_costs": None,
+    }
+    if df_daily is None or df_daily.empty or entry_price <= 0 or initial_stop <= 0:
+        return out
+
+    idx = df_daily.index
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    idx = pd.DatetimeIndex(idx).normalize()
+    opens = df_daily["Open"].to_numpy(dtype=float)
+    highs = df_daily["High"].to_numpy(dtype=float)
+    lows = df_daily["Low"].to_numpy(dtype=float)
+    closes = df_daily["Close"].to_numpy(dtype=float)
+
+    entry_ts = pd.Timestamp(entry_date).normalize()
+    slip = float(slippage_pct) / 100.0
+    comm = float(commission_pct) / 100.0
+    eff_in = float(entry_price) * (1.0 + slip)
+    risk_ps = max(eff_in - float(initial_stop), 1e-6)
+
+    def _net_r(exit_px: float) -> float:
+        return ((exit_px * (1.0 - slip) - eff_in) - (float(entry_price) + exit_px) * comm) / risk_ps
+
+    after_pos = np.flatnonzero(idx > entry_ts)
+    if len(after_pos) > 0:
+        nd_open = float(opens[after_pos[0]])
+        if np.isfinite(nd_open) and nd_open > 0:
+            out["next_day_open"] = round(nd_open, 4)
+            out["next_day_open_r_after_costs"] = round(float(_net_r(nd_open)), 3)
+
+    curr_stop = float(initial_stop)
+    tp1 = eff_in + risk_ps
+    tp2 = eff_in + 2.0 * risk_ps
+    be_stop = eff_in * 1.001
+    tp1_hit = False
+    banked = 0.0
+    rem = 1.0
+
+    same_pos = np.flatnonzero(idx == entry_ts)
+    if len(same_pos) > 0:
+        i0 = int(same_pos[0])
+        o0, l0, c0 = float(opens[i0]), float(lows[i0]), float(closes[i0])
+        if np.isfinite(l0) and l0 <= curr_stop:
+            ex_px = min(o0, curr_stop) if (np.isfinite(o0) and o0 < curr_stop) else curr_stop
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = str(idx[i0].date())
+            out["exit_price"] = round(ex_px, 4)
+            out["exit_reason"] = "STOP_SAME_DAY"
+            out["outcome_r_after_costs"] = round(float(_net_r(ex_px)), 3)
+            return out
+        if np.isfinite(c0):
+            out["unrealized_r_after_costs"] = round(float(_net_r(c0)), 3)
+
+    days_held = 0
+    for pos in after_pos:
+        k = int(pos)
+        days_held += 1
+        ok, hk, lk, ck = float(opens[k]), float(highs[k]), float(lows[k]), float(closes[k])
+        dt_str = str(idx[k].date())
+
+        if np.isfinite(ok) and ok <= curr_stop:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(ok, 4)
+            out["exit_reason"] = "STOP_GAP_OPEN"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(banked + rem * _net_r(ok)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+        if np.isfinite(lk) and lk <= curr_stop:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(curr_stop, 4)
+            out["exit_reason"] = "STOP_HIT"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(banked + rem * _net_r(curr_stop)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+        if not tp1_hit and np.isfinite(hk) and hk >= tp1:
+            tp1_hit = True
+            banked += 0.5 * _net_r(tp1)
+            rem = 0.5
+            curr_stop = max(curr_stop, be_stop)
+        if np.isfinite(hk) and hk >= tp2:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(tp2, 4)
+            out["exit_reason"] = "TP2_HIT"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(banked + rem * _net_r(tp2)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+        if days_held >= max_hold_days:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(ck, 4)
+            out["exit_reason"] = "TIME_MAX_HOLD"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(banked + rem * _net_r(ck)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+        if np.isfinite(ck):
+            out["unrealized_r_after_costs"] = round(float(banked + rem * _net_r(ck)), 3)
+
+    out["current_stop"] = round(curr_stop, 4)
+    out["days_held"] = days_held
+    return out
+
+
 def backfill_tripwire_outcomes(
     events_path: str,
     daily_frames: Dict[str, Any],
     slippage_pct_by_market: Optional[Dict[str, float]] = None,
     comm_pct_by_market: Optional[Dict[str, float]] = None,
+    recompute_all: bool = False,
 ) -> int:
     """
-    Phase 4 forward-log outcome backfill: populates `next_day_open` and
-    `outcome_r_after_costs` (next-day open exit or stop hit on trigger day)
-    for logged tripwire events in `tripwire_events.jsonl`.
+    Forward-log outcome tracker for `tripwire_events.jsonl`:
+      - `DAILY_55D`: runs the EXACT shared `daily_trend.swing_engine.simulate_daily_55d_exit()`
+        used by the backtest (trigger-day stop check + initial stop + monotonic 20-day low trail).
+      - `1H_VCP`: runs stop-checked 1R/2R scale + 5-day max hold.
+      - Trades remain `trade_status='OPEN'` (`outcome_r_after_costs=None`) until an actual
+        stop, target, or max-hold exit occurs; never prematurely closed at next-day open.
+      - `next_day_open` and `next_day_open_r_after_costs` are recorded as separate diagnostic fields.
+      - Automatically recomputes legacy rows (`outcome_model_version != 'v2_stop_trail'`) and
+        updates all `OPEN` rows on each EOD pass (or every row if `recompute_all=True`).
     """
+    from daily_trend.swing_engine import simulate_daily_55d_exit
+
     p = Path(events_path)
     if not p.is_file():
         return 0
@@ -614,27 +781,52 @@ def backfill_tripwire_outcomes(
             obj = json.loads(ln)
         except Exception:
             continue
-        if obj.get("outcome_r_after_costs") is None:
+
+        needs_eval = (
+            recompute_all
+            or obj.get("outcome_model_version") != OUTCOME_MODEL_VERSION
+            or obj.get("trade_status") != "CLOSED"
+        )
+        if needs_eval:
             sym = obj.get("symbol")
             df = daily_frames.get(sym)
             sess_str = obj.get("session_date")
             if df is not None and not df.empty and sess_str:
-                idx = df.index.tz_localize(None).normalize() if getattr(df.index, "tz", None) is not None else df.index.normalize()
-                after = df[idx > sess_str]
-                if not after.empty:
-                    nd_open = float(after.iloc[0]["Open"])
-                    mkt = str(obj.get("market", "US")).upper()
-                    slip = slip_map.get(mkt, 0.03) / 100.0
-                    comm = comm_map.get(mkt, 0.05) / 100.0
-                    entry = float(obj["live_price"])
-                    stop = float(obj["structural_stop"])
-                    eff_in = entry * (1.0 + slip)
-                    eff_out = nd_open * (1.0 - slip)
-                    risk_ps = max(eff_in - stop, 1e-6)
-                    r_net = ((eff_out - eff_in) - (entry + nd_open) * comm) / risk_ps
-                    obj["next_day_open"] = round(nd_open, 4)
-                    obj["outcome_r_after_costs"] = round(float(r_net), 3)
+                mkt = str(obj.get("market", "US")).upper()
+                slip_pct = float(slip_map.get(mkt, 0.03))
+                comm_pct = float(comm_map.get(mkt, 0.005))
+                entry = float(obj["live_price"])
+                stop = float(obj["structural_stop"])
+                tf_tag = str(obj.get("source_timeframe", "1H_VCP") or "1H_VCP")
+
+                if tf_tag == "DAILY_55D":
+                    res = simulate_daily_55d_exit(
+                        df_daily=df,
+                        entry_date=sess_str,
+                        entry_price=entry,
+                        initial_stop=stop,
+                        slippage_pct=slip_pct,
+                        commission_pct=comm_pct,
+                        max_hold_days=180,
+                    )
+                else:
+                    res = _simulate_1h_vcp_daily_exit(
+                        df_daily=df,
+                        entry_date=sess_str,
+                        entry_price=entry,
+                        initial_stop=stop,
+                        slippage_pct=slip_pct,
+                        commission_pct=comm_pct,
+                        max_hold_days=5,
+                    )
+
+                prev_snapshot = {k: obj.get(k) for k in list(res.keys()) + ["outcome_model_version"]}
+                obj.update(res)
+                obj["outcome_model_version"] = OUTCOME_MODEL_VERSION
+                new_snapshot = {k: obj.get(k) for k in list(res.keys()) + ["outcome_model_version"]}
+                if new_snapshot != prev_snapshot:
                     updated += 1
+
         out_rows.append(json.dumps(obj))
 
     if updated > 0:
@@ -742,7 +934,9 @@ class LiveTripwireMonitor:
                     risk_ps = max(px - cand.structural_stop, 1e-6)
                     risk_pct = (risk_ps / px) * 100.0
                     passes_score = cand.score >= self.cfg.min_score_to_alert
-                    should_send = bool(passes_score and self.cfg.telegram_enabled)
+                    is_1h_vcp = (tf_tag == "1H_VCP")
+                    telegram_allowed_for_source = (not is_1h_vcp) or self.cfg.allow_1h_vcp_telegram
+                    should_send = bool(passes_score and self.cfg.telegram_enabled and telegram_allowed_for_source)
                     ev = TripwireEvent(
                         market=mkt,
                         session_date=cand.session_date,
@@ -772,12 +966,13 @@ class LiveTripwireMonitor:
                         factor_risk_pct=getattr(cand, "factor_risk_pct", round(risk_pct, 2)),
                         factor_vdu_ratio=getattr(cand, "factor_vdu_ratio", None),
                         factor_pierced_count=getattr(cand, "factor_pierced_count", None),
+                        current_stop=round(cand.structural_stop, 4),
                     )
                     self._fired_keys.add(key)
-                    # Log EVERY confirmed cross (including score < 70 with alert_sent=False)
+                    # Log EVERY confirmed cross (1H_VCP + DAILY_55D, including score < 70)
                     self._append_event(ev)
 
-                    if passes_score:
+                    if passes_score and telegram_allowed_for_source:
                         fired_now.append(ev)
                         if should_send:
                             self.telegram_sender(format_tripwire_telegram_html(ev))

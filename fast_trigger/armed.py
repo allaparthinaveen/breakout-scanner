@@ -241,7 +241,7 @@ def build_armed_candidates(
                 ctx_parts.append(str(sec_name))
         context_summary = " · ".join(ctx_parts)
 
-        # Compute OOS-calibrated monotonic Tripwire score (fallback to composite_score only if setup is minimal mock)
+        # Compute frozen Tripwire score (fallback to composite_score only if setup is minimal mock)
         has_rich_attrs = any(
             getattr(s, attr, None) is not None
             for attr in ("htf_confirmed", "vdu_ratio", "failed_breakouts_in_base", "sector_rs_pct")

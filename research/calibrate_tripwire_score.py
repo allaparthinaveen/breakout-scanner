@@ -8,10 +8,12 @@ same shared HTF 1D trend (`compute_live_htf_trend`) and 20-bar 1H relative stren
 (`compute_live_rs_20bar`) functions used by live `breakout_scanner/scanner.py`.
 
 Reports N, WR%, Mean R (after slippage + statutory costs), and Profit Factor (PF)
-by score bucket (<50, 50-69, 70-84, 85+), per market (US, NSE) and per year (Y1, Y2).
+by score bucket (<50, 50-69, 70-84, 85+), per market (US, NSE) and across the two
+chronological halves (H1, H2) of the 2-year historical sample.
 
-Note on weights/thresholds:
-  This script evaluates the FROZEN score weights and thresholds without modifying them.
+Note: This is an IN-SAMPLE historical evaluation (no train/test split — weights were
+inspected on this 2-year dataset and are frozen here without modification). True
+prospective validation comes strictly from forward live logs (`tripwire_events.jsonl`).
 """
 from __future__ import annotations
 
@@ -368,8 +370,8 @@ def _print_bucket_table(title: str, df: pd.DataFrame, groups: pd.Series, min_n: 
             continue
         for period_lbl, sub in [
             ("ALL", sub_all),
-            ("Y1", sub_all[sub_all["half"] == "Y1"]),
-            ("Y2", sub_all[sub_all["half"] == "Y2"]),
+            ("H1", sub_all[sub_all["half"] == "H1"]),
+            ("H2", sub_all[sub_all["half"] == "H2"]),
         ]:
             if len(sub) == 0:
                 continue
@@ -397,8 +399,8 @@ def analyze_market(market: str) -> None:
         return
     min_ts, max_ts = df["ts"].min(), df["ts"].max()
     mid = min_ts + (max_ts - min_ts) / 2
-    df["half"] = np.where(df["ts"] <= mid, "Y1", "Y2")
-    print(f" Window: Y1={min_ts.date()}..{mid.date()} | Y2={(mid + pd.Timedelta(days=1)).date()}..{max_ts.date()}", flush=True)
+    df["half"] = np.where(df["ts"] <= mid, "H1", "H2")
+    print(f" Window (in-sample chronological halves): H1={min_ts.date()}..{mid.date()} | H2={(mid + pd.Timedelta(days=1)).date()}..{max_ts.date()}", flush=True)
     print(f"======================================================================================", flush=True)
 
     # Phase 1 + Phase 2 primary deliverable: end-to-end calibrated score buckets by market & year

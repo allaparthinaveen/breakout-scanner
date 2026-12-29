@@ -52,6 +52,7 @@ def test_anti_wick_two_tick_guard_and_session_dedupe(tmp_path: Path) -> None:
     cfg = TripwireConfig(
         enabled=True,
         telegram_enabled=True,
+        allow_1h_vcp_telegram=True,
         confirm_ticks=2,
         max_extension_pct=1.5,
         data_dir=str(tmp_path),
@@ -283,7 +284,7 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
     from fast_trigger.tripwire import LiveQuote
     sent = []
     cfg = TripwireConfig(
-        enabled=True, telegram_enabled=True, confirm_ticks=1,
+        enabled=True, telegram_enabled=True, allow_1h_vcp_telegram=True, confirm_ticks=1,
         min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
         data_dir=str(tmp_path),
     )
@@ -318,7 +319,7 @@ def test_calibrated_score_monotonic_rejects_hair_trigger_and_dead_vol() -> None:
     trap_score = compute_calibrated_tripwire_score(inverted_trap, pivot=100.0, stop=99.1)  # 0.9% hair-trigger stop
     assert trap_score < 20.0
 
-    # Proven top OOS setup: 1D Bull + Positive RS + 2.5% Stop Room + Active Vol + 2 Pierces -> 100!
+    # High-scoring setup across all 5 frozen factors: 1D Bull + Positive RS + 2.5% Stop Room + Base Vol + 2 Pierces -> 100!
     strong_setup = SimpleNamespace(
         htf_confirmed=True, htf_trend=1, htf_4h_confirmed=True,
         sector_rs_pct=4.5, rs_trend="↗", vdu_ratio=0.95, failed_breakouts_in_base=2,
@@ -441,7 +442,7 @@ def test_phase4_logs_below_70_with_all_factors_and_backfills_outcomes(tmp_path: 
 
     sent = []
     cfg = TripwireConfig(
-        enabled=True, telegram_enabled=True, confirm_ticks=1,
+        enabled=True, telegram_enabled=True, allow_1h_vcp_telegram=True, confirm_ticks=1,
         min_extension_pct=0.15, max_extension_pct=1.5, min_score_to_alert=70.0,
         data_dir=str(tmp_path),
     )
@@ -472,13 +473,13 @@ def test_phase4_logs_below_70_with_all_factors_and_backfills_outcomes(tmp_path: 
     assert r["factor_pierced_count"] == 0
     assert r["factor_risk_pct"] is not None
 
-    # Verify nightly backfill populates next_day_open and outcome_r_after_costs
+    # Verify nightly backfill: stays OPEN if stop/TP2 not hit within 3 bars, while next_day_open is separate!
     daily_df = pd.DataFrame(
         {
-            "Open": [200.0, 202.0, 205.0, 208.0],
-            "High": [202.0, 206.0, 209.0, 212.0],
-            "Low": [199.0, 201.0, 204.0, 207.0],
-            "Close": [201.5, 205.0, 208.0, 211.0],
+            "Open": [200.0, 202.0, 203.0, 204.0],
+            "High": [202.0, 203.0, 204.0, 205.0],
+            "Low": [199.5, 201.0, 202.0, 203.0],
+            "Close": [201.5, 202.5, 203.5, 204.5],
         },
         index=pd.to_datetime(["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]),
     )
@@ -486,8 +487,143 @@ def test_phase4_logs_below_70_with_all_factors_and_backfills_outcomes(tmp_path: 
     assert updated == 1
     r2 = json.loads(events_file.read_text(encoding="utf-8").splitlines()[0])
     assert r2["next_day_open"] == 202.0
-    assert r2["outcome_r_after_costs"] is not None
-    assert r2["outcome_r_after_costs"] > 0.0
+    assert r2["next_day_open_r_after_costs"] is not None
+    assert r2["trade_status"] == "OPEN"
+    assert r2["outcome_r_after_costs"] is None  # Still OPEN — NOT prematurely closed at next-day open!
+    assert r2["outcome_model_version"] == "v2_stop_trail"
+
+
+def test_1h_vcp_telegram_suppressed_by_default_while_logged_and_daily_55d_still_alerts(tmp_path: Path) -> None:
+    sent = []
+    # Default config: allow_1h_vcp_telegram=False (net negative across all 1H_VCP score buckets)
+    cfg = TripwireConfig(
+        enabled=True,
+        telegram_enabled=True,
+        confirm_ticks=1,
+        min_extension_pct=0.15,
+        max_extension_pct=1.5,
+        min_score_to_alert=70.0,
+        data_dir=str(tmp_path),
+    )
+    assert cfg.allow_1h_vcp_telegram is False
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+
+    cand_1h = ArmedCandidate(
+        symbol="AAPL", session_date="2026-12-29", pivot=200.0, structural_stop=195.0,
+        atr=3.0, score=100.0, time_armed_utc="2026-12-29T15:31:00+00:00",
+        source_timeframe="1H_VCP",
+    )
+    cand_55d = ArmedCandidate(
+        symbol="MSFT", session_date="2026-12-29", pivot=400.0, structural_stop=380.0,
+        atr=8.0, score=90.0, time_armed_utc="2026-12-29T00:00:00+00:00",
+        source_timeframe="DAILY_55D",
+    )
+    evs = mon.evaluate_prices(
+        "US",
+        [cand_1h, cand_55d],
+        {"AAPL": 200.50, "MSFT": 401.00},
+        provider_label="Alpaca Live (IEX)",
+    )
+    # ONLY DAILY_55D alerts Telegram; 1H_VCP is suppressed even at score=100
+    assert [e.symbol for e in evs] == ["MSFT"]
+    assert len(sent) == 1
+    assert "LIVE BREAKOUT TRIPWIRE [DAILY_55D] — MSFT" in sent[0]
+
+    # BOTH are logged in tripwire_events.jsonl with accurate alert_sent flags
+    rows = [json.loads(ln) for ln in (tmp_path / "tripwire_events.jsonl").read_text(encoding="utf-8").splitlines()]
+    by_sym = {r["symbol"]: r for r in rows}
+    assert set(by_sym.keys()) == {"AAPL", "MSFT"}
+    assert by_sym["AAPL"]["alert_sent"] is False
+    assert by_sym["MSFT"]["alert_sent"] is True
+
+
+def test_backfill_daily_55d_stop_check_stays_open_trails_20d_low_and_recomputes_legacy(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    from fast_trigger.tripwire import backfill_tripwire_outcomes
+
+    events_file = tmp_path / "tripwire_events.jsonl"
+
+    # Row 1: Same-day stop hit on trigger day (Low <= initial_stop)
+    ev_same_day_stop = {
+        "market": "US", "session_date": "2026-11-02", "symbol": "STOPME",
+        "pivot": 100.0, "live_price": 100.2, "structural_stop": 95.0,
+        "source_timeframe": "DAILY_55D",
+        # Simulate legacy broken backfill that ignored stop and used next-day open!
+        "next_day_open": 98.0, "outcome_r_after_costs": -0.44,
+    }
+    # Row 2: Survives trigger day, trends up, stays OPEN, then later hits 20-day low trailing stop!
+    ev_runner = {
+        "market": "US", "session_date": "2026-11-02", "symbol": "RUNNER",
+        "pivot": 100.0, "live_price": 100.2, "structural_stop": 94.0,
+        "source_timeframe": "DAILY_55D",
+        # Legacy broken backfill prematurely closed at next-day open!
+        "next_day_open": 101.0, "outcome_r_after_costs": 0.12,
+    }
+    events_file.write_text(
+        json.dumps(ev_same_day_stop) + "\n" + json.dumps(ev_runner) + "\n",
+        encoding="utf-8",
+    )
+
+    # STOPME daily data: on trigger day 2026-11-02 Low drops to 94.0 (<= 95.0 stop!)
+    dates_s = pd.bdate_range("2026-10-01", "2026-11-05")
+    df_stopme = pd.DataFrame(
+        {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0},
+        index=dates_s,
+    )
+    df_stopme.loc["2026-11-02", "Low"] = 94.0
+    df_stopme.loc["2026-11-03", "Open"] = 98.0
+
+    # RUNNER daily data (Part 1): 20 prior bars + 5 post-entry rising bars (NO stop hit yet -> MUST stay OPEN!)
+    dates_r1 = pd.bdate_range("2026-10-05", periods=25)  # 2026-11-02 is index 20
+    lows_r1 = np.linspace(92.0, 114.0, 25)
+    df_runner_open = pd.DataFrame(
+        {"Open": lows_r1 + 1.0, "High": lows_r1 + 3.0, "Low": lows_r1, "Close": lows_r1 + 2.0},
+        index=dates_r1,
+    )
+    df_runner_open.loc["2026-11-02", "Low"] = 99.0
+    df_runner_open.loc["2026-11-03", "Open"] = 101.5
+
+    # Pass 1: Recomputes BOTH legacy rows cleanly
+    n1 = backfill_tripwire_outcomes(str(events_file), {"STOPME": df_stopme, "RUNNER": df_runner_open})
+    assert n1 == 2
+    rows1 = {r["symbol"]: r for r in (json.loads(l) for l in events_file.read_text(encoding="utf-8").splitlines())}
+
+    # STOPME MUST be CLOSED via STOP_SAME_DAY with ~ -1.0R (NOT -0.44 from next-day open!)
+    assert rows1["STOPME"]["trade_status"] == "CLOSED"
+    assert rows1["STOPME"]["exit_reason"] == "STOP_SAME_DAY"
+    assert rows1["STOPME"]["exit_date"] == "2026-11-02"
+    assert rows1["STOPME"]["outcome_r_after_costs"] < -0.95
+    assert rows1["STOPME"]["next_day_open"] == 98.0
+    assert rows1["STOPME"]["next_day_open_r_after_costs"] is not None
+
+    # RUNNER MUST stay OPEN (outcome_r_after_costs=None!) with next_day_open separate & current_stop trailed > 94.0!
+    assert rows1["RUNNER"]["trade_status"] == "OPEN"
+    assert rows1["RUNNER"]["outcome_r_after_costs"] is None
+    assert rows1["RUNNER"]["next_day_open"] == 101.5
+    assert rows1["RUNNER"]["next_day_open_r_after_costs"] is not None
+    assert rows1["RUNNER"]["current_stop"] > 94.0
+    assert rows1["RUNNER"]["unrealized_r_after_costs"] > 1.0
+
+    # Pass 2: Append 20 more rising bars so 20-day low trails well above entry, then a breakdown bar hits trail!
+    extra_dates = pd.bdate_range(dates_r1[-1] + pd.offsets.BDay(1), periods=21)
+    extra_lows = np.full(21, 120.0)
+    extra_lows[-1] = 110.0  # Final bar drops below 20-day low (120.0) -> triggers STOP_TRAIL_HIT!
+    df_extra = pd.DataFrame(
+        {"Open": 122.0, "High": 124.0, "Low": extra_lows, "Close": 121.0},
+        index=extra_dates,
+    )
+    df_extra.iloc[-1, df_extra.columns.get_loc("Open")] = 121.0
+    df_extra.iloc[-1, df_extra.columns.get_loc("Close")] = 112.0
+    df_runner_closed = pd.concat([df_runner_open, df_extra])
+
+    n2 = backfill_tripwire_outcomes(str(events_file), {"STOPME": df_stopme, "RUNNER": df_runner_closed})
+    assert n2 == 1  # ONLY RUNNER updated; STOPME already CLOSED v2
+    rows2 = {r["symbol"]: r for r in (json.loads(l) for l in events_file.read_text(encoding="utf-8").splitlines())}
+    assert rows2["RUNNER"]["trade_status"] == "CLOSED"
+    assert rows2["RUNNER"]["exit_reason"] == "STOP_TRAIL_HIT"
+    assert rows2["RUNNER"]["exit_price"] == 120.0
+    assert rows2["RUNNER"]["outcome_r_after_costs"] > 3.0  # Captured the +3R winner via 20-day low trail!
 
 
 

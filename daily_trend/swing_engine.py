@@ -300,6 +300,154 @@ def build_daily_pivot_armed_candidates(
     return regime, armed_dicts
 
 
+def simulate_daily_55d_exit(
+    df_daily: pd.DataFrame,
+    entry_date: str,
+    entry_price: float,
+    initial_stop: float,
+    slippage_pct: float = 0.03,
+    commission_pct: float = 0.005,
+    max_hold_days: int = 180,
+) -> Dict[str, Any]:
+    """
+    Single shared exit simulator for `DAILY_55D` used by BOTH:
+      1. `research/backtest_daily_55d_tripwire.py` (historical benchmark), AND
+      2. `fast_trigger/tripwire.py:backfill_tripwire_outcomes()` (live forward log).
+
+    Exact exit rules:
+      - Trigger day (`entry_date`): checks whether `Low <= initial_stop` (conservative
+        same-day stop-out); if survived, updates trailing stop to `max(initial_stop, Low20)`.
+      - Subsequent days (`idx > entry_date`): gap-through open (`Open <= curr_stop`) or
+        intrabar low (`Low <= curr_stop`) closes the trade; otherwise raises monotonic
+        20-day low trailing stop (`Low20_Curr`). Max hold `max_hold_days`.
+      - If no exit has occurred by the latest available daily bar, the trade stays `OPEN`
+        (`outcome_r_after_costs = None`) with `current_stop` and `unrealized_r_after_costs`
+        updated — never prematurely closed at next-day open.
+      - Separately records `next_day_open` and `next_day_open_r_after_costs` as diagnostic
+        fields only.
+    """
+    out: Dict[str, Any] = {
+        "trade_status": "OPEN",
+        "exit_date": None,
+        "exit_price": None,
+        "exit_reason": None,
+        "current_stop": round(float(initial_stop), 4),
+        "days_held": 0,
+        "outcome_r_after_costs": None,
+        "unrealized_r_after_costs": None,
+        "next_day_open": None,
+        "next_day_open_r_after_costs": None,
+    }
+    if df_daily is None or df_daily.empty or entry_price <= 0 or initial_stop <= 0:
+        return out
+
+    df = df_daily
+    idx = df.index
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    idx = pd.DatetimeIndex(idx).normalize()
+
+    if "Low20_Curr" in df.columns:
+        low20_arr = df["Low20_Curr"].to_numpy(dtype=float)
+    else:
+        low20_arr = df["Low"].astype(float).rolling(20).min().to_numpy(dtype=float)
+
+    opens = df["Open"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+
+    entry_ts = pd.Timestamp(entry_date).normalize()
+    slip = float(slippage_pct) / 100.0
+    comm = float(commission_pct) / 100.0
+    eff_in = float(entry_price) * (1.0 + slip)
+    risk_ps = max(eff_in - float(initial_stop), 1e-6)
+
+    def _net_r(exit_px: float) -> float:
+        return ((exit_px * (1.0 - slip) - eff_in) - (float(entry_price) + exit_px) * comm) / risk_ps
+
+    # Separate diagnostic: next trading day open after entry_date
+    after_pos = np.flatnonzero(idx > entry_ts)
+    if len(after_pos) > 0:
+        nd_open = float(opens[after_pos[0]])
+        if np.isfinite(nd_open) and nd_open > 0:
+            out["next_day_open"] = round(nd_open, 4)
+            out["next_day_open_r_after_costs"] = round(float(_net_r(nd_open)), 3)
+
+    curr_stop = float(initial_stop)
+
+    # 1. Trigger-day stop check FIRST (conservative: if daily Low <= initial_stop -> stopped same day)
+    same_pos = np.flatnonzero(idx == entry_ts)
+    if len(same_pos) > 0:
+        i0 = int(same_pos[0])
+        o0, l0, c0 = float(opens[i0]), float(lows[i0]), float(closes[i0])
+        if np.isfinite(l0) and l0 <= curr_stop:
+            ex_px = min(o0, curr_stop) if (np.isfinite(o0) and o0 < curr_stop) else curr_stop
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = str(idx[i0].date())
+            out["exit_price"] = round(ex_px, 4)
+            out["exit_reason"] = "STOP_SAME_DAY"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = 0
+            out["outcome_r_after_costs"] = round(float(_net_r(ex_px)), 3)
+            return out
+        if np.isfinite(low20_arr[i0]):
+            curr_stop = max(curr_stop, float(low20_arr[i0]))
+        if np.isfinite(c0):
+            out["unrealized_r_after_costs"] = round(float(_net_r(c0)), 3)
+
+    # 2. Walk subsequent completed bars monotonically raising 20-day low trailing stop
+    days_held = 0
+    for pos in after_pos:
+        k = int(pos)
+        days_held += 1
+        ok, lk, ck = float(opens[k]), float(lows[k]), float(closes[k])
+        dt_str = str(idx[k].date())
+
+        if np.isfinite(ok) and ok <= curr_stop:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(ok, 4)
+            out["exit_reason"] = "STOP_GAP_OPEN"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(_net_r(ok)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+
+        if np.isfinite(lk) and lk <= curr_stop:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(curr_stop, 4)
+            out["exit_reason"] = "STOP_TRAIL_HIT"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(_net_r(curr_stop)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+
+        if np.isfinite(low20_arr[k]):
+            curr_stop = max(curr_stop, float(low20_arr[k]))
+
+        if days_held >= max_hold_days:
+            out["trade_status"] = "CLOSED"
+            out["exit_date"] = dt_str
+            out["exit_price"] = round(ck, 4)
+            out["exit_reason"] = "TIME_MAX_HOLD"
+            out["current_stop"] = round(curr_stop, 4)
+            out["days_held"] = days_held
+            out["outcome_r_after_costs"] = round(float(_net_r(ck)), 3)
+            out["unrealized_r_after_costs"] = None
+            return out
+
+        if np.isfinite(ck):
+            out["unrealized_r_after_costs"] = round(float(_net_r(ck)), 3)
+
+    # Still OPEN — do not fabricate a premature exit
+    out["current_stop"] = round(curr_stop, 4)
+    out["days_held"] = days_held
+    return out
+
+
 def evaluate_open_position_update(
     pos: Dict[str, Any],
     raw_df: pd.DataFrame,
