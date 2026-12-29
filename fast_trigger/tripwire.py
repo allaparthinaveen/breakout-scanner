@@ -576,23 +576,24 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
     ]
     if rs_str:
         metric_rows.append(("Rel. strength", rs_str))
-    metrics_pre = "\n".join(f"{k:<15s}{_html.escape(v)}" for k, v in metric_rows)
+    metrics_pre = "\n".join(f"{k:<16s}{_html.escape(v)}" for k, v in metric_rows)
 
-    # Confirmation bullets
-    conf_lines: List[str] = [f"• Above pivot: {_html.escape(hold_str)} ✅"]
+    # Confirmation aligned code block (matching Live & Risk blocks)
+    conf_rows: List[Tuple[str, str]] = [("Above pivot", f"{hold_str} ✅")]
     if ev.vwap is not None and ev.vwap > 0:
         vwap_tag = " (IEX)" if is_partial_iex else ""
         if ev.live_price >= ev.vwap:
-            conf_lines.append(f"• VWAP: Above <code>{cur}{ev.vwap:.2f}</code>{vwap_tag} ✅ PASS")
+            conf_rows.append(("VWAP", f"Above {cur}{ev.vwap:.2f}{vwap_tag} ✅ PASS"))
         else:
-            conf_lines.append(f"• VWAP: Below <code>{cur}{ev.vwap:.2f}</code>{vwap_tag} ⚠️")
+            conf_rows.append(("VWAP", f"Below {cur}{ev.vwap:.2f}{vwap_tag} ⚠️"))
     if ev.day_volume is not None and ev.day_volume > 0:
         vol_src = "IEX partial" if is_partial_iex else ("NSE exchange" if ev.market == "NSE" else "Consolidated")
-        conf_lines.append(f"• Volume: {vol_src} — <code>{_format_volume_short(ev.day_volume)}</code>")
+        conf_rows.append(("Volume", f"{vol_src} — {_format_volume_short(ev.day_volume)}"))
     if trend_str:
-        conf_lines.append(f"• Trend: {_html.escape(trend_str)}")
+        conf_rows.append(("Trend", trend_str))
+    conf_pre = "\n".join(f"{k:<14s}{_html.escape(v)}" for k, v in conf_rows)
 
-    # Risk management table
+    # Risk management aligned code block
     if ev.source_timeframe == "DAILY_55D":
         icon = "🏆"
         title = f"DAILY_55D BREAKOUT — {_html.escape(ev.symbol)}"
@@ -608,14 +609,14 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
         ("Initial stop", f"{cur}{ev.structural_stop:.2f}"),
         ("Stop distance", stop_dist),
         ("Max alloc @ 1% risk", alloc_str),
-        ("Exit", exit_str),
+        ("Exit plan", exit_str),
     ]
     risk_pre = "\n".join(f"{k:<21s}{_html.escape(v)}" for k, v in risk_rows)
 
     sections = [
         f"{icon} <b>{title}</b>  <code>[WATCH]</code>\n<i>{_html.escape(ts_line)} · {_html.escape(ev.provider)}</i>",
         f"<pre>{metrics_pre}</pre>",
-        "<b>Confirmation</b>\n" + "\n".join(conf_lines),
+        f"<b>Confirmation</b>\n<pre>{conf_pre}</pre>",
         f"<b>Risk management</b>\n<pre>{risk_pre}</pre>",
         "<i>Early breakout detection. Verify market-wide volume and chart before execution.</i>",
     ]

@@ -305,7 +305,7 @@ def test_phoenixltd_stop_tightening_score_floor_min_push_and_rich_card(tmp_path:
     assert len(sent) == 1
     assert "IST | " in sent[0]
     assert "NSE exchange" in sent[0]
-    assert "VWAP: Above" in sent[0]
+    assert "VWAP" in sent[0] and "Above ₹" in sent[0]
     assert "Multi-TF (1D+4H)" in sent[0]
 
 
@@ -683,7 +683,8 @@ def test_five_alert_hygiene_fixes_iex_label_hold_time_atr_sizing_and_no_rank(tmp
     msg = sent[0]
     # 1. Partial IEX feed labeled honestly (never pretends to be consolidated Day Vol)
     assert "IEX partial" in msg
-    assert "VWAP: Above" in msg and "(IEX)" in msg and "PASS" in msg
+    assert "VWAP" in msg and "Above $" in msg and "(IEX)" in msg and "PASS" in msg
+    assert "<b>Confirmation</b>\n<pre>" in msg
     # 2. Time-based acceptance shown clearly
     assert "5m 00s hold" in msg
     # 3. ATR-relative extension shown
