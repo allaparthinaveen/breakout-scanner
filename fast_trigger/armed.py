@@ -67,8 +67,7 @@ def extract_tripwire_factors(setup: Any, pivot: float, stop: float) -> Dict[str,
 
 def compute_calibrated_tripwire_score(setup: Any, pivot: float, stop: float) -> float:
     """
-    Frozen 0-100 1H_VCP Tripwire Score (weights and thresholds frozen per review protocol).
-    Evaluated end-to-end by `research/calibrate_tripwire_score.py`:
+    Frozen 0-100 1H_VCP Tripwire Score (5 technical factors; not a win probability):
       1. Daily Macro Trend (htf_confirmed / 1D > 50 SMA rising):  25 pts (or 10 pts if 4H only)
       2. Relative Strength (sector_rs_pct > 0 / rs_trend == '↗'): 20 pts
       3. Stop Room (risk_pct >= 2.0% -> 20, 1.2-2.0% -> 12):      20 pts
