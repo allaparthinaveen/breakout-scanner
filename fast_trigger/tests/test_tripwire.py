@@ -695,5 +695,58 @@ def test_five_alert_hygiene_fixes_iex_label_hold_time_atr_sizing_and_no_rank(tmp
     assert "99/100" not in msg and "Rank:" not in msg
 
 
+def test_skip_last_15_minutes_suppresses_telegram_but_keeps_first_15_mins_and_logs(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from fast_trigger.tripwire import LiveQuote
+
+    sent = []
+    cfg = TripwireConfig(
+        enabled=True,
+        telegram_enabled=True,
+        allow_1h_vcp_telegram=True,
+        confirm_ticks=1,
+        min_hold_seconds=0,
+        daily_min_hold_seconds=0,
+        skip_last_minutes=15,
+        min_extension_pct=0.15,
+        max_extension_pct=1.5,
+        data_dir=str(tmp_path),
+    )
+    mon = LiveTripwireMonitor(cfg=cfg, telegram_sender=lambda m: (sent.append(m), True)[1])
+
+    # 1. Final 15 mins of NSE (15:20 IST = 09:50 UTC -> 10 mins to 15:30 close): SUPPRESSED on Telegram, STILL LOGGED!
+    c_late = ArmedCandidate(
+        symbol="PRESTIGE.NS", session_date="2026-12-30", pivot=1690.0, structural_stop=1665.0,
+        atr=12.0, score=90.0, time_armed_utc="2026-12-30T09:00:00+00:00", source_timeframe="1H_VCP",
+    )
+    t_late = datetime(2026, 12, 30, 9, 50, 0, tzinfo=timezone.utc)  # 15:20 IST (10m to close)
+    evs_late = mon.evaluate_prices(
+        "NSE", [c_late], {"PRESTIGE.NS": LiveQuote(price=1696.0, volume=500_000, vwap=1692.0)},
+        "Upstox Live NSE", now_utc=t_late,
+    )
+    assert evs_late == []
+    assert sent == []
+
+    # 2. First 15 mins of NSE (09:26 IST = 03:56 UTC -> 364 mins to close): ALLOWED (still observing first 15m!)
+    c_open = ArmedCandidate(
+        symbol="SONACOMS.NS", session_date="2026-12-30", pivot=1016.0, structural_stop=952.0,
+        atr=25.0, score=90.0, time_armed_utc="2026-12-30T00:00:00+00:00", source_timeframe="DAILY_55D",
+    )
+    t_open = datetime(2026, 12, 30, 3, 56, 0, tzinfo=timezone.utc)  # 09:26 IST
+    evs_open = mon.evaluate_prices(
+        "NSE", [c_open], {"SONACOMS.NS": LiveQuote(price=1020.5, volume=374_000, vwap=1014.5)},
+        "Upstox Live NSE", now_utc=t_open,
+    )
+    assert [e.symbol for e in evs_open] == ["SONACOMS.NS"]
+    assert len(sent) == 1
+
+    # Verify BOTH are logged in tripwire_events.jsonl with accurate alert_sent & minutes_to_close
+    rows = {r["symbol"]: r for r in (json.loads(l) for l in (tmp_path / "tripwire_events.jsonl").read_text(encoding="utf-8").splitlines())}
+    assert rows["PRESTIGE.NS"]["alert_sent"] is False
+    assert rows["PRESTIGE.NS"]["minutes_to_close"] == 10
+    assert rows["SONACOMS.NS"]["alert_sent"] is True
+    assert rows["SONACOMS.NS"]["minutes_to_close"] == 364
+
+
 
 

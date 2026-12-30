@@ -561,7 +561,7 @@ class CloudDaemonRunner:
                 self.logger.info(
                     f"⚡ [TRIPWIRE] Live Breakout Tripwire ACTIVE (poll={tw_cfg.poll_interval_sec}s, "
                     f"confirm_ticks={tw_cfg.confirm_ticks}, hold={tw_cfg.min_hold_seconds}s/{tw_cfg.daily_min_hold_seconds}s, "
-                    f"telegram={'ON' if tw_cfg.telegram_enabled else 'OFF'}, "
+                    f"skip_last={tw_cfg.skip_last_minutes}m, telegram={'ON' if tw_cfg.telegram_enabled else 'OFF'}, "
                     f"1h_vcp_telegram={'ON' if tw_cfg.allow_1h_vcp_telegram else 'OFF (log-only)'})"
                 )
         except Exception as tw_init_exc:

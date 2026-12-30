@@ -595,11 +595,17 @@ class SessionScheduler:
             if not is_latest_candle:
                 continue
 
-            # Never fabricate time.time() when breakout_time is missing/unparseable (fail closed in safeguards)
+            # For RETEST signals, staleness must check the fresh retest bar timestamp (not the older original breakout bar).
+            # Never fabricate time.time() when timestamp is missing/unparseable (fail closed in safeguards).
             candle_epoch = None
-            if hasattr(s, 'breakout_time') and s.breakout_time:
+            ts_source = (
+                getattr(s, 'retest_time', None)
+                if (getattr(s, 'retest_confirmed', False) and getattr(s, 'retest_time', None))
+                else getattr(s, 'breakout_time', None)
+            )
+            if ts_source:
                 try:
-                    candle_epoch = datetime.fromisoformat(str(s.breakout_time)).timestamp()
+                    candle_epoch = datetime.fromisoformat(str(ts_source)).timestamp()
                 except Exception:
                     candle_epoch = None
 

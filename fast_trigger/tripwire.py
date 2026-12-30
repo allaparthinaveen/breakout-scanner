@@ -61,6 +61,7 @@ class TripwireConfig:
     confirm_ticks: int = 2
     min_hold_seconds: int = 180           # 3-min time-based acceptance above pivot for 1H_VCP
     daily_min_hold_seconds: int = 300     # 5-min time-based acceptance above pivot for DAILY_55D
+    skip_last_minutes: int = 15           # Suppress Telegram alerts in final N mins before session close (0=disabled)
     min_extension_pct: float = 0.15       # Filters ₹0.01 / +0.01% micro-kisses
     max_extension_pct: float = 1.5
     min_score_to_alert: float = 70.0      # Filters low-score (<70) noise
@@ -89,6 +90,7 @@ class TripwireConfig:
         ticks = max(1, min(5, int(_get("FAST_TRIGGER_CONFIRM_TICKS", "2") or "2")))
         min_hold_s = max(0, min(3600, int(_get("FAST_TRIGGER_MIN_HOLD_SEC", "180") or "180")))
         daily_hold_s = max(0, min(3600, int(_get("FAST_TRIGGER_DAILY_MIN_HOLD_SEC", "300") or "300")))
+        skip_last_m = max(0, min(120, int(_get("FAST_TRIGGER_SKIP_LAST_MIN", "15") or "15")))
         min_ext = max(0.0, float(_get("FAST_TRIGGER_MIN_EXT_PCT", "0.15") or "0.15"))
         max_ext = float(_get("FAST_TRIGGER_MAX_EXT_PCT", "1.5") or "1.5")
         min_sc = float(_get("FAST_TRIGGER_MIN_SCORE", "70") or "70")
@@ -104,6 +106,7 @@ class TripwireConfig:
             confirm_ticks=ticks,
             min_hold_seconds=min_hold_s,
             daily_min_hold_seconds=daily_hold_s,
+            skip_last_minutes=skip_last_m,
             min_extension_pct=min_ext,
             max_extension_pct=max_ext,
             min_score_to_alert=min_sc,
@@ -670,7 +673,7 @@ def _minutes_to_session_close(now_dt: datetime, market: str) -> Optional[int]:
             close_dt = loc.replace(hour=16, minute=0, second=0, microsecond=0)
         else:
             return None
-        return max(0, int((close_dt - loc).total_seconds() // 60))
+        return int((close_dt - loc).total_seconds() // 60)
     except Exception:
         return None
 
@@ -1017,7 +1020,17 @@ class LiveTripwireMonitor:
                     passes_score = cand.score >= self.cfg.min_score_to_alert
                     is_1h_vcp = (tf_tag == "1H_VCP")
                     telegram_allowed_for_source = (not is_1h_vcp) or self.cfg.allow_1h_vcp_telegram
-                    should_send = bool(passes_score and self.cfg.telegram_enabled and telegram_allowed_for_source)
+                    in_close_blackout = (
+                        self.cfg.skip_last_minutes > 0
+                        and mins_to_close is not None
+                        and 0 <= mins_to_close <= self.cfg.skip_last_minutes
+                    )
+                    should_send = bool(
+                        passes_score
+                        and self.cfg.telegram_enabled
+                        and telegram_allowed_for_source
+                        and not in_close_blackout
+                    )
                     ev = TripwireEvent(
                         market=mkt,
                         session_date=cand.session_date,
@@ -1057,7 +1070,7 @@ class LiveTripwireMonitor:
                     # Log EVERY confirmed cross (1H_VCP + DAILY_55D, including score < 70)
                     self._append_event(ev)
 
-                    if passes_score and telegram_allowed_for_source:
+                    if passes_score and telegram_allowed_for_source and not in_close_blackout:
                         fired_now.append(ev)
                         if should_send:
                             self.telegram_sender(format_tripwire_telegram_html(ev))

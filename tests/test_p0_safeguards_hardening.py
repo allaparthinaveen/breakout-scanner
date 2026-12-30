@@ -138,3 +138,50 @@ def test_p0_5_stop_direction_validated_across_all_gates() -> None:
     ok_rm_s, _, rsn_s = rm.validate_structural_risk(100.0, 98.0, direction=-1)
     assert ok_rm_s is False and "INVALID_STOP_DIRECTION" in rsn_s
     assert rm.calculate_position_size(100_000.0, 100.0, 98.0, direction=-1) == 0.0
+
+
+def test_scheduler_retest_uses_fresh_retest_time_instead_of_old_breakout_time(tmp_path) -> None:
+    """BUY · Retest must validate staleness against retest_time, not the 2-hour-old original breakout_time."""
+    from datetime import datetime, timedelta, timezone
+    from breakout_scanner.scheduler import SessionScheduler
+
+    sched = SessionScheduler(
+        cfg_path="config/profiles/us_production.yaml",
+        watchlist_files=[],
+        dedup_file=str(tmp_path / "dedup.json"),
+        log_file=str(tmp_path / "sched.log"),
+    )
+    sched.portfolio_state.active_positions.clear()
+    sched.send_telegram_alert = MagicMock(return_value=True)
+    sched.load_symbols = MagicMock(return_value=["TENB"])
+    sched.provider.get_ticker_quote = MagicMock(return_value={
+        "symbol": "TENB", "last_price": 59.35, "bid": 59.30, "ask": 59.40,
+        "volume": 250000.0, "spread_pct": 0.168, "quote_source": "REAL_QUOTE",
+        "is_estimated_spread": False, "estimated_spread_pct": None,
+    })
+
+    now_dt = datetime.now(timezone.utc)
+    s_retest = Setup(
+        symbol="TENB",
+        state=State.BUY,
+        direction=1,
+        entry=59.32,
+        stop=58.06,
+        current_price=59.35,
+        risk_pct=2.12,
+        composite_grade="A+",
+        composite_score=90,
+        tp1=60.58,
+        tp2=61.84,
+        bars_since_breakout=1,
+        retest_confirmed=True,
+        breakout_type="RETEST_HOLD",
+        breakout_time=(now_dt - timedelta(hours=3)).isoformat(),  # Old original breakout bar
+        retest_time=(now_dt - timedelta(minutes=2)).isoformat(),  # Fresh retest bar!
+        friction_r=0.05,
+    )
+    sched.scanner.scan = MagicMock(return_value=[s_retest])
+
+    res = sched.scan_and_alert()
+    assert res["safeguards_rejected"] == 0
+    assert res["actionable_trades"] == 1
