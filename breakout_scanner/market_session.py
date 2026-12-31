@@ -112,6 +112,16 @@ STANDARD_MARKET_CONFIGS: Dict[str, MarketSessionConfig] = {
 }
 
 
+# Fallback regular weekday hours (open_hm, close_hm, break_start_hm, break_end_hm, fixed_holidays_md)
+# Used ONLY when a date falls outside `exchange_calendars`' recorded horizon (e.g. XBOM/BSE after 2026-12-31).
+FALLBACK_SESSION_HOURS: Dict[str, Tuple[Tuple[int, int], Tuple[int, int], Optional[Tuple[int, int]], Optional[Tuple[int, int]], set]] = {
+    "US":   ((9, 30), (16, 0), None, None, {(1, 1), (7, 4), (12, 25)}),
+    "NSE":  ((9, 15), (15, 30), None, None, {(1, 26), (8, 15), (10, 2), (12, 25)}),
+    "TSE":  ((9, 0),  (15, 30), (11, 30), (12, 30), {(1, 1), (1, 2), (1, 3)}),
+    "HKEX": ((9, 30), (16, 0),  (12, 0),  (13, 0),  {(1, 1), (12, 25)}),
+}
+
+
 class MarketSessionManager:
     """
     Manages exchange calendar logic, session boundaries, lunch breaks,
@@ -119,12 +129,75 @@ class MarketSessionManager:
     """
 
     _calendar_cache: Dict[str, Any] = {}
+    _fallback_warned: set = set()
 
     def __init__(self, config: MarketSessionConfig):
         self.config = config
         self.tz = ZoneInfo(config.timezone)
         self.calendar_name = self.resolve_calendar_code(config.calendar_code)
         self.calendar = self._get_cached_calendar(self.calendar_name)
+
+    def _warn_fallback_once(self, session_label: str) -> None:
+        key = (self.config.market_id, self.calendar_name)
+        if key not in self._fallback_warned:
+            self._fallback_warned.add(key)
+            logger.warning(
+                f"⚠️ [{self.config.market_id}] Date/time '{session_label}' is beyond exchange_calendars "
+                f"'{self.calendar_name}' horizon (last_session={getattr(self.calendar, 'last_session', '?')}). "
+                f"Using deterministic weekday regular-hours fallback."
+            )
+
+    def _in_calendar_date_range(self, session_label: str) -> bool:
+        try:
+            d_ts = pd.Timestamp(session_label)
+            return bool(self.calendar.first_session <= d_ts <= self.calendar.last_session)
+        except Exception:
+            return False
+
+    def _in_calendar_minute_range(self, ts_utc: pd.Timestamp) -> bool:
+        try:
+            first_m = self.calendar.first_minute
+            last_m = self.calendar.last_minute
+            return bool(first_m <= ts_utc <= last_m)
+        except Exception:
+            return False
+
+    def _fallback_is_trading_day(self, session_label: str) -> bool:
+        if self.calendar_name == "24/7" or self.config.market_id == "CRYPTO":
+            return True
+        d = pd.Timestamp(session_label).date()
+        if d.weekday() >= 5:  # Saturday / Sunday
+            return False
+        spec = FALLBACK_SESSION_HOURS.get(self.config.market_id)
+        if spec and (d.month, d.day) in spec[4]:
+            return False
+        return True
+
+    def _fallback_session_bounds(self, session_label: str) -> Tuple[Optional[pd.Timestamp], Optional[pd.Timestamp]]:
+        if not self._fallback_is_trading_day(session_label):
+            return None, None
+        d = pd.Timestamp(session_label).date()
+        if self.calendar_name == "24/7" or self.config.market_id == "CRYPTO":
+            o = pd.Timestamp(datetime(d.year, d.month, d.day, 0, 0, tzinfo=self.tz))
+            c = pd.Timestamp(datetime(d.year, d.month, d.day, 23, 59, tzinfo=self.tz))
+            return o, c
+        spec = FALLBACK_SESSION_HOURS.get(self.config.market_id)
+        if not spec:
+            return None, None
+        (oh, om), (ch, cm) = spec[0], spec[1]
+        o = pd.Timestamp(datetime(d.year, d.month, d.day, oh, om, tzinfo=self.tz))
+        c = pd.Timestamp(datetime(d.year, d.month, d.day, ch, cm, tzinfo=self.tz))
+        return o, c
+
+    def _fallback_break_bounds(self, session_label: str) -> Tuple[Optional[pd.Timestamp], Optional[pd.Timestamp]]:
+        spec = FALLBACK_SESSION_HOURS.get(self.config.market_id)
+        if not spec or spec[2] is None or spec[3] is None:
+            return None, None
+        d = pd.Timestamp(session_label).date()
+        (bsh, bsm), (beh, bem) = spec[2], spec[3]
+        bs = pd.Timestamp(datetime(d.year, d.month, d.day, bsh, bsm, tzinfo=self.tz))
+        be = pd.Timestamp(datetime(d.year, d.month, d.day, beh, bem, tzinfo=self.tz))
+        return bs, be
 
     @classmethod
     def resolve_calendar_code(cls, code: str) -> str:
@@ -134,7 +207,17 @@ class MarketSessionManager:
     @classmethod
     def _get_cached_calendar(cls, name: str):
         if name not in cls._calendar_cache:
-            cls._calendar_cache[name] = xcals.get_calendar(name)
+            try:
+                cls._calendar_cache[name] = xcals.get_calendar(name)
+            except Exception as exc:
+                logger.warning(
+                    f"⚠️ xcals.get_calendar('{name}') failed ({exc}); retrying with bounded 2026 horizon."
+                )
+                try:
+                    cls._calendar_cache[name] = xcals.get_calendar(name, end=pd.Timestamp("2026-12-31"))
+                except Exception as exc2:
+                    logger.warning(f"⚠️ Bounded calendar load for '{name}' also failed ({exc2}); using weekday fallback.")
+                    cls._calendar_cache[name] = None
         return cls._calendar_cache[name]
 
     @classmethod
@@ -169,12 +252,15 @@ class MarketSessionManager:
         else:
             ts = self.to_market_tz(dt)
             session_label = ts.strftime("%Y-%m-%d")
-        return bool(self.calendar.is_session(session_label))
+        if self._in_calendar_date_range(session_label):
+            return bool(self.calendar.is_session(session_label))
+        self._warn_fallback_once(session_label)
+        return self._fallback_is_trading_day(session_label)
 
     def is_open(self, dt: Optional[Union[str, datetime, pd.Timestamp]] = None) -> bool:
         """
         Returns True if the exchange is currently open (and not in lunch break).
-        Safe across all server locations (Singapore, UTC, US, India).
+        Safe across all server locations (Singapore, UTC, US, India) and past exchange_calendars horizon.
         """
         if dt is None:
             ts_utc = pd.Timestamp.now(tz="UTC")
@@ -185,7 +271,24 @@ class MarketSessionManager:
                 ts_utc = ts.tz_localize(local_tz).tz_convert("UTC")
             else:
                 ts_utc = ts.tz_convert("UTC")
-        return bool(self.calendar.is_open_on_minute(ts_utc))
+        if self._in_calendar_minute_range(ts_utc):
+            try:
+                return bool(self.calendar.is_open_on_minute(ts_utc))
+            except Exception:
+                pass
+        # Deterministic fallback when ts_utc exceeds exchange_calendars horizon (e.g. XBOM after 2026-12-31 09:59 UTC)
+        local_ts = ts_utc.tz_convert(self.tz)
+        session_label = local_ts.strftime("%Y-%m-%d")
+        self._warn_fallback_once(session_label)
+        open_dt, close_dt = self.get_session_bounds(session_label)
+        if open_dt is None or close_dt is None:
+            return False
+        if not (open_dt <= local_ts < close_dt):
+            return False
+        b_start, b_end = self.get_break_bounds(session_label)
+        if b_start is not None and b_end is not None and (b_start <= local_ts < b_end):
+            return False
+        return True
 
     def is_session_active_or_recent_close(
         self,
@@ -217,8 +320,9 @@ class MarketSessionManager:
             return False
 
         try:
-            close_utc = self.calendar.session_close(session_label)
-            if close_utc is not None:
+            _, close_local = self.get_session_bounds(session_label)
+            if close_local is not None:
+                close_utc = close_local.tz_convert("UTC")
                 diff_sec = (ts_utc - close_utc).total_seconds()
                 if 0 <= diff_sec <= (grace_minutes * 60):
                     return True
@@ -252,9 +356,11 @@ class MarketSessionManager:
         if not self.is_trading_day(session_label):
             return None, None
 
-        open_utc = self.calendar.session_open(session_label)
-        close_utc = self.calendar.session_close(session_label)
-        return open_utc.tz_convert(self.tz), close_utc.tz_convert(self.tz)
+        if self._in_calendar_date_range(session_label):
+            open_utc = self.calendar.session_open(session_label)
+            close_utc = self.calendar.session_close(session_label)
+            return open_utc.tz_convert(self.tz), close_utc.tz_convert(self.tz)
+        return self._fallback_session_bounds(session_label)
 
     def get_break_bounds(
         self, dt: Union[str, date, datetime, pd.Timestamp]
@@ -265,6 +371,9 @@ class MarketSessionManager:
         session_label = pd.Timestamp(dt).strftime("%Y-%m-%d")
         if not self.is_trading_day(session_label):
             return None, None
+
+        if not self._in_calendar_date_range(session_label):
+            return self._fallback_break_bounds(session_label)
 
         try:
             b_start = self.calendar.session_break_start(session_label)
@@ -285,6 +394,8 @@ class MarketSessionManager:
         """Detects early close sessions (e.g. US Black Friday, Christmas Eve)."""
         session_label = pd.Timestamp(dt).strftime("%Y-%m-%d")
         if not self.is_trading_day(session_label):
+            return False
+        if not self._in_calendar_date_range(session_label):
             return False
         try:
             return bool(self.calendar.is_early_close(session_label))
@@ -613,12 +724,15 @@ class MultiMarketOrchestrator:
             check_dt = check_dt.tz_localize(local_tz).tz_convert("UTC")
         active = []
         for mid, mgr in self.managers.items():
-            if include_recent_close:
-                if mgr.is_session_active_or_recent_close(check_dt):
-                    active.append(mid)
-            else:
-                if mgr.is_open(check_dt):
-                    active.append(mid)
+            try:
+                if include_recent_close:
+                    if mgr.is_session_active_or_recent_close(check_dt):
+                        active.append(mid)
+                else:
+                    if mgr.is_open(check_dt):
+                        active.append(mid)
+            except Exception as exc:
+                logger.warning(f"⚠️ [{mid}] Failed to evaluate active market status for {check_dt}: {exc}")
         return active
 
     def get_next_global_event(

@@ -285,3 +285,27 @@ def test_multi_market_orchestrator_global_flow():
     market_id, event_type, event_time_utc = next_ev
     assert market_id in ["TSE", "HKEX", "CRYPTO", "NSE", "US"]
     assert event_time_utc > pd.Timestamp("2026-11-08 23:00:00+00:00")
+
+
+def test_post_2026_xbom_calendar_horizon_does_not_crash():
+    """
+    Reproduces the 2026-12-31 10:00 UTC crash when XBOM/BSE calendar ends at 2026-12-31 09:59 UTC.
+    US must remain active on 2026-12-31 16:43 UTC and NSE must work cleanly in 2027+.
+    """
+    orch = MultiMarketOrchestrator(markets=["US", "NSE"])
+
+    # Exact crash timestamp from EC2 (2026-12-31 16:43 UTC = 11:43 EST, 22:13 IST)
+    active_nye = orch.get_active_markets("2026-12-31 16:43:00+00:00")
+    assert active_nye == ["US"]
+
+    # Fri Jan 1, 2027 05:00 UTC = 10:30 IST (NSE open, US closed for New Year's Day)
+    active_nyd = orch.get_active_markets("2027-01-01 05:00:00+00:00")
+    assert active_nyd == ["NSE"]
+
+    # Mon Jan 4, 2027: NSE regular candle schedule & US open both work cleanly
+    nse_mgr = orch.get_manager("NSE")
+    nse_closes = nse_mgr.get_candle_close_schedule("2027-01-04", timeframe="1h")
+    assert [c.strftime("%H:%M") for c in nse_closes] == ["10:15", "11:15", "12:15", "13:15", "14:15", "15:15", "15:30"]
+    assert orch.get_active_markets("2027-01-04 16:00:00+00:00") == ["US"]
+    # Sat Jan 2, 2027: both closed
+    assert orch.get_active_markets("2027-01-02 05:00:00+00:00") == []
