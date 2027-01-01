@@ -1,0 +1,49 @@
+# Fundamentals-Lite Configuration (LOG-ONLY, Default OFF)
+# All thresholds, windows, caps, and data-quality flags live here. No magic numbers in code.
+
+fundamentals_lite:
+  enabled: false                    # Overridden by env FUNDAMENTALS_LITE_ENABLED (default false)
+  telegram_enabled: false           # Overridden by env FUNDAMENTALS_LITE_TELEGRAM (default false)
+
+  # Cache & fetch safety limits
+  cache_ttl_hours: 24.0
+  failed_cache_ttl_minutes: 15.0
+  max_refresh_per_scan: 10
+  max_concurrency: 4
+  fetch_timeout_seconds: 8.0
+  earnings_dates_limit: 12
+
+  # Calendar-day tolerance for matching same quarter 1 year earlier (Q vs Q-4)
+  yoy_min_days: 330
+  yoy_max_days: 400
+
+  # Revenue line-item priority on quarterly_income_stmt (US only)
+  revenue_row_candidates:
+    - "Total Revenue"
+    - "Operating Revenue"
+
+  # Market-specific data policy (informed by Phase 0 & Amendment 6 spot-check)
+  markets:
+    US:
+      fetch_revenue: true
+      eps_verified: true
+      group_a:
+        min_eps_yoy_pct: 20.0
+        require_accelerating: true
+        min_revenue_yoy_pct: 10.0
+    NSE:
+      fetch_revenue: false          # Phase 0: NSE revenue YoY pairability was only 43.2%
+      eps_verified: false           # Amendment 6 spot-check failed (3/8 standalone vs consolidated mismatch)
+      group_a:
+        min_eps_yoy_pct: 20.0
+        require_accelerating: true
+        min_revenue_yoy_pct: null
+
+  # Pre-registered analysis minimum sample sizes (Phase 1b & Phase 3)
+  analysis:
+    historical_min_per_group: 30
+    forward_min_total_closed: 60
+    forward_min_per_group: 20
+    bootstrap_resamples: 10000
+    bootstrap_seed: 42
+    confidence_level: 0.95

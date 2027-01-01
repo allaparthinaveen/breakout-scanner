@@ -52,6 +52,73 @@ def read_jsonl_file(filepath: str) -> List[dict]:
     return rows
 
 
+def _aggregate_fundamentals_lite(events: List[dict], market_ledger: List[dict]) -> Dict[str, Any]:
+    """Aggregates Fundamentals-lite telemetry from scan events and ledger rows."""
+    fl_events = [e for e in events if e.get("event") == "fundamentals_lite_scan"]
+    symbols_fetched = sum(int(e.get("fetched", 0) or 0) for e in fl_events)
+    cache_hits = sum(int(e.get("cache_hits", 0) or 0) for e in fl_events)
+    cache_misses = sum(int(e.get("cache_misses", 0) or 0) for e in fl_events)
+    cap_skipped = sum(int(e.get("cap_skipped", 0) or 0) for e in fl_events)
+
+    status_counts: Dict[str, int] = {}
+    null_counts: Dict[str, int] = {}
+    failures: List[Dict[str, str]] = []
+    lat_weighted_sum = 0.0
+    lat_weight = 0
+
+    for e in fl_events:
+        for k, v in (e.get("status_counts") or {}).items():
+            status_counts[k] = status_counts.get(k, 0) + int(v or 0)
+        for k, v in (e.get("null_counts") or {}).items():
+            null_counts[k] = null_counts.get(k, 0) + int(v or 0)
+        for fitem in (e.get("failures") or []):
+            if isinstance(fitem, dict):
+                failures.append(fitem)
+        fetched_n = int(e.get("fetched", 0) or 0)
+        avg_ms = float(e.get("avg_fetch_ms", 0.0) or 0.0)
+        if fetched_n > 0 and avg_ms > 0:
+            lat_weighted_sum += avg_ms * fetched_n
+            lat_weight += fetched_n
+
+    # Fallback to ledger rows if no scan events logged (e.g. direct ledger write)
+    if not status_counts and market_ledger:
+        tracked = (
+            "revenue_yoy_pct",
+            "eps_yoy_pct",
+            "prior_q_eps_yoy_pct",
+            "growth_accelerating",
+            "next_earnings_date",
+            "last_earnings_date",
+        )
+        for r in market_ledger:
+            snap = r.get("fundamentals")
+            if not isinstance(snap, dict):
+                continue
+            st = snap.get("status", "UNAVAILABLE")
+            status_counts[st] = status_counts.get(st, 0) + 1
+            for f in tracked:
+                if snap.get(f) is None:
+                    null_counts[f] = null_counts.get(f, 0) + 1
+
+    total_snaps = sum(status_counts.values())
+    null_rates_pct = {
+        k: round((v / total_snaps) * 100.0, 1)
+        for k, v in null_counts.items()
+    } if total_snaps > 0 else {}
+    avg_fetch_ms = round(lat_weighted_sum / lat_weight, 1) if lat_weight > 0 else 0.0
+
+    return {
+        "symbols_fetched": symbols_fetched,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "cap_skipped": cap_skipped,
+        "status_counts": status_counts,
+        "null_rates_pct": null_rates_pct,
+        "avg_fetch_ms": avg_fetch_ms,
+        "failures": failures,
+    }
+
+
 def generate_eod_summary(
     market: str,
     date_str: str,
@@ -408,6 +475,7 @@ def generate_eod_summary(
             "count": len(late_chase_shadow_entries),
             "rows": late_chase_shadow_entries,
         },
+        "fundamentals_lite": _aggregate_fundamentals_lite(events, market_ledger),
     }
 
 
@@ -536,6 +604,32 @@ def format_eod_markdown(summary: Dict[str, Any]) -> str:
     ])
     for p in summary.get("performance", {}).get("slowest_10_fetch_latency", []):
         lines.append(f"- **{p['symbol']}**: `{p['latency_ms']:.1f}ms` (Scan: `{p['scan_id']}`)")
+
+    fl = summary.get("fundamentals_lite", {})
+    lines.extend([
+        "",
+        "## Fundamentals-lite",
+    ])
+    if not fl or (fl.get("symbols_fetched", 0) == 0 and fl.get("cache_hits", 0) == 0 and not fl.get("status_counts")):
+        lines.append("*Disabled or no candidate symbols enriched during this session.*")
+    else:
+        lines.append(
+            f"- **Symbols Fetched:** `{fl.get('symbols_fetched', 0)}` | "
+            f"**Cache Hits / Misses:** `{fl.get('cache_hits', 0)}` / `{fl.get('cache_misses', 0)}` | "
+            f"**Cap Skipped:** `{fl.get('cap_skipped', 0)}`"
+        )
+        lines.append(
+            f"- **Status Counts:** `{json.dumps(fl.get('status_counts', {}))}` | "
+            f"**Avg Fetch Time:** `{fl.get('avg_fetch_ms', 0.0)}ms`"
+        )
+        null_rates = fl.get("null_rates_pct", {})
+        if null_rates:
+            nr_str = ", ".join(f"{k}: {v}%" for k, v in null_rates.items())
+            lines.append(f"- **Null Rates:** {nr_str}")
+        fl_fails = fl.get("failures", [])
+        lines.append(f"- **Failures:** `{len(fl_fails)}`")
+        for fitem in fl_fails[:5]:
+            lines.append(f"  - **{fitem.get('symbol')}**: `{fitem.get('error')}`")
 
     return "\n".join(lines)
 

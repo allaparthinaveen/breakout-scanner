@@ -55,6 +55,7 @@ def record_forward_test_ledger(
     cfg: Dict[str, Any],
     slate: Optional[Any] = None,
     ledger_path: str = "logs/forward_test_ledger.jsonl",
+    fundamentals_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> int:
     """
     Appends structured audit lines to JSONL ledger for new candidate trade signals.
@@ -116,6 +117,51 @@ def record_forward_test_ledger(
     records_written = 0
     records_modified = False
     new_records = []
+
+    # Optional Fundamentals-Lite sidecar enrichment (LOG-ONLY, behind FUNDAMENTALS_LITE_ENABLED)
+    fl_snapshots: Optional[Dict[str, Dict[str, Any]]] = fundamentals_by_symbol
+    if fl_snapshots is None:
+        try:
+            from .fundamentals_lite import (
+                fetch_fundamentals_for_candidates,
+                is_fundamentals_lite_enabled,
+            )
+
+            if is_fundamentals_lite_enabled(cfg):
+                cand_syms: List[str] = []
+                for s in setups:
+                    if s.state not in (State.BUY, State.SELL):
+                        continue
+                    ep = s.entry or s.current_price
+                    if not ep or not s.stop or ep == s.stop:
+                        continue
+                    is_eval = (
+                        s.symbol in approved_symbols
+                        or s.symbol in rejected_map
+                        or s.symbol in suppressed_map
+                    )
+                    if not s.is_fresh_entry and not is_eval:
+                        continue
+                    cand_syms.append(s.symbol)
+                if cand_syms:
+                    fl_snapshots, fl_metrics = fetch_fundamentals_for_candidates(
+                        cand_syms, scan_id=scan_id
+                    )
+                    try:
+                        from .run_logger import log_event
+
+                        log_event(
+                            event="fundamentals_lite_scan",
+                            market=cfg.get("market") if isinstance(cfg, dict) else None,
+                            scan_id=scan_id,
+                            **fl_metrics,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    fl_snapshots = {}
+        except Exception:
+            fl_snapshots = None
 
     for s in setups:
         # Trade ledger strictly records candidate trade breakouts (BUY/SELL).
@@ -297,6 +343,16 @@ def record_forward_test_ledger(
             "realized_r": None,
         }
 
+        # Optional post-slate earnings status backfill (improves UNKNOWN->OK without touching slate/warnings)
+        fl_snap = fl_snapshots.get(s.symbol) if isinstance(fl_snapshots, dict) else None
+        if fl_snap is not None:
+            try:
+                from .fundamentals_lite import backfill_earnings_status_from_snapshot
+
+                backfill_earnings_status_from_snapshot(s, fl_snap)
+            except Exception:
+                pass
+
         record = {
             "schema_version": "v1.1",
             "scan_id": scan_id,
@@ -378,6 +434,9 @@ def record_forward_test_ledger(
                     "hit_stop": False,
                 },
         }
+
+        if fl_snap is not None:
+            record["fundamentals"] = fl_snap
 
         new_records.append(record)
         existing_signals[signal_id] = record

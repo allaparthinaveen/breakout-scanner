@@ -748,6 +748,22 @@ class SessionScheduler:
                 self.logger.info(f"🤫 [QUIET] No actionable trades, in-progress trades, or fresh rejections for {market_label} mid-session. Suppressing empty Telegram report.")
             else:
                 allow_shorts = bool(self.cfg.get("breakout", {}).get("allow_shorts", True)) if isinstance(self.cfg, dict) else True
+                fund_map_for_tg = None
+                try:
+                    from .fundamentals_lite import (
+                        fetch_fundamentals_for_candidates,
+                        is_fundamentals_lite_enabled,
+                        is_fundamentals_lite_telegram_enabled,
+                    )
+
+                    if is_fundamentals_lite_enabled(self.cfg) and is_fundamentals_lite_telegram_enabled(self.cfg):
+                        tg_syms = [s.symbol for s in active_setups]
+                        fund_map_for_tg, _ = fetch_fundamentals_for_candidates(
+                            tg_syms, market=self.market_id
+                        )
+                except Exception:
+                    fund_map_for_tg = None
+
                 report_html = format_scan_report_html(
                     setups,
                     market=self.market_id,
@@ -757,6 +773,7 @@ class SessionScheduler:
                     scan_stats=scan_stats,
                     open_positions=self.portfolio_state.get_open_positions(),
                     allow_shorts=allow_shorts,
+                    fundamentals_by_symbol=fund_map_for_tg,
                 )
                 self.logger.info(f"🚨 DISPATCHING MARKET SCAN REPORT (2A + 2B) for {market_label}: {report_signature}")
                 self.logger.info("\n" + report_html)

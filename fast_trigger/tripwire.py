@@ -546,7 +546,11 @@ def _split_rs_and_trend(context_summary: str) -> Tuple[Optional[str], Optional[s
     return rs_str, tr_str
 
 
-def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
+def format_tripwire_telegram_html(
+    ev: TripwireEvent,
+    fundamentals_snapshot: Optional[Dict[str, Any]] = None,
+    include_fundamentals_line: bool = False,
+) -> str:
     import html as _html
 
     cur = "₹" if ev.market == "NSE" else "$"
@@ -621,8 +625,14 @@ def format_tripwire_telegram_html(ev: TripwireEvent) -> str:
         f"<pre>{metrics_pre}</pre>",
         f"<b>Confirmation</b>\n<pre>{conf_pre}</pre>",
         f"<b>Risk management</b>\n<pre>{risk_pre}</pre>",
-        "<i>Early breakout detection. Verify market-wide volume and chart before execution.</i>",
     ]
+    if include_fundamentals_line:
+        from breakout_scanner.fundamentals_lite import format_fundamentals_telegram_line
+
+        sections.append(f"<i>{_html.escape(format_fundamentals_telegram_line(fundamentals_snapshot))}</i>")
+    sections.append(
+        "<i>Early breakout detection. Verify market-wide volume and chart before execution.</i>"
+    )
     return "\n\n".join(sections)
 
 
@@ -954,9 +964,12 @@ class LiveTripwireMonitor:
                 continue
         return keys
 
-    def _append_event(self, ev: TripwireEvent) -> None:
+    def _append_event(self, ev: TripwireEvent, fundamentals: Optional[Dict[str, Any]] = None) -> None:
+        payload = asdict(ev)
+        if fundamentals is not None:
+            payload["fundamentals"] = fundamentals
         with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(asdict(ev)) + "\n")
+            fh.write(json.dumps(payload) + "\n")
 
     def evaluate_prices(
         self,
@@ -1067,13 +1080,40 @@ class LiveTripwireMonitor:
                     )
                     self._fired_keys.add(key)
                     self._first_above_utc.pop(key, None)
+
+                    # Optional Fundamentals-Lite sidecar (LOG-ONLY, behind FUNDAMENTALS_LITE_ENABLED)
+                    fl_snap = None
+                    fl_tg_on = False
+                    try:
+                        from breakout_scanner.fundamentals_lite import (
+                            fetch_fundamentals_for_candidates,
+                            is_fundamentals_lite_enabled,
+                            is_fundamentals_lite_telegram_enabled,
+                        )
+
+                        if is_fundamentals_lite_enabled():
+                            snaps, _ = fetch_fundamentals_for_candidates(
+                                [cand.symbol], market=mkt, as_of_utc=now_dt
+                            )
+                            fl_snap = snaps.get(cand.symbol)
+                            fl_tg_on = is_fundamentals_lite_telegram_enabled()
+                    except Exception:
+                        fl_snap = None
+                        fl_tg_on = False
+
                     # Log EVERY confirmed cross (1H_VCP + DAILY_55D, including score < 70)
-                    self._append_event(ev)
+                    self._append_event(ev, fundamentals=fl_snap)
 
                     if passes_score and telegram_allowed_for_source and not in_close_blackout:
                         fired_now.append(ev)
                         if should_send:
-                            self.telegram_sender(format_tripwire_telegram_html(ev))
+                            self.telegram_sender(
+                                format_tripwire_telegram_html(
+                                    ev,
+                                    fundamentals_snapshot=fl_snap,
+                                    include_fundamentals_line=fl_tg_on,
+                                )
+                            )
             else:
                 # Below pivot or below min push cushion -> reset anti-wick streak & hold timer
                 self._tick_counts[key] = 0

@@ -170,7 +170,12 @@ def _render_setup_card_body_lines(s: Setup, curr_sym: str) -> List[str]:
     return lines
 
 
-def _render_fresh_entry_card(s: Setup, curr_sym: str) -> str:
+def _render_fresh_entry_card(
+    s: Setup,
+    curr_sym: str,
+    fundamentals_snapshot: Optional[Dict[str, Any]] = None,
+    include_fundamentals_line: bool = False,
+) -> str:
     """Render an indivisible mobile-first card for a Section 2A fresh candidate."""
     sym = html.escape(str(s.symbol))
     action = "Retest" if s.retest_confirmed else "Breakout"
@@ -184,6 +189,11 @@ def _render_fresh_entry_card(s: Setup, curr_sym: str) -> str:
     lines = [f"{dir_icon} <b>{sym}</b>  |  <b>{dir_lbl}</b> · {action}"]
     lines.extend(_render_setup_card_body_lines(s, curr_sym))
 
+    if include_fundamentals_line:
+        from .fundamentals_lite import format_fundamentals_telegram_line
+
+        lines.append(f"<i>{html.escape(format_fundamentals_telegram_line(fundamentals_snapshot))}</i>")
+
     if getattr(s, "is_next_session_candidate", False):
         lines.append("<i>Status:</i> 🌅 NEXT-SESSION CANDIDATE (Market closed — manual review)")
     else:
@@ -193,7 +203,13 @@ def _render_fresh_entry_card(s: Setup, curr_sym: str) -> str:
     return "\n".join(lines)
 
 
-def _render_rejected_fresh_card(s: Setup, reason: str, curr_sym: str) -> str:
+def _render_rejected_fresh_card(
+    s: Setup,
+    reason: str,
+    curr_sym: str,
+    fundamentals_snapshot: Optional[Dict[str, Any]] = None,
+    include_fundamentals_line: bool = False,
+) -> str:
     """Render an indivisible mobile-first card for a fresh but safeguard-rejected setup."""
     sym = html.escape(str(s.symbol))
     action = "Retest" if s.retest_confirmed else "Breakout"
@@ -209,6 +225,11 @@ def _render_rejected_fresh_card(s: Setup, reason: str, curr_sym: str) -> str:
         f"<i>Reason:</i> {html.escape(str(reason))}",
     ]
     lines.extend(_render_setup_card_body_lines(s, curr_sym))
+
+    if include_fundamentals_line:
+        from .fundamentals_lite import format_fundamentals_telegram_line
+
+        lines.append(f"<i>{html.escape(format_fundamentals_telegram_line(fundamentals_snapshot))}</i>")
 
     if getattr(s, "is_next_session_candidate", False):
         lines.append("<i>Status:</i> ⚠️ Rejected · Next-session candidate (manual review only — do not chase)")
@@ -487,6 +508,7 @@ def format_scan_report_html(
     scan_stats: Optional[Any] = None,
     open_positions: Optional[List[Any]] = None,
     allow_shorts: bool = True,
+    fundamentals_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """
     Full multi-symbol MARKET SCAN REPORT formatted for mobile Telegram (HTML).
@@ -669,18 +691,35 @@ def format_scan_report_html(
     else:
         sec_2a_head = _render_section_heading("🟢 <b>FRESH ACTIONABLE ENTRIES</b>")
 
+    show_fund_line = fundamentals_by_symbol is not None
+
     if not fresh_setups:
         if fresh_rejected_setups:
             blocks.append("\n".join([sec_2a_head, "<i>(None)</i>"]))
             blocks.append("⚠️ <b>Fresh but rejected:</b>")
             for s, r_reason in fresh_rejected_setups:
-                blocks.append(_render_rejected_fresh_card(s, r_reason, curr_sym))
+                blocks.append(
+                    _render_rejected_fresh_card(
+                        s,
+                        r_reason,
+                        curr_sym,
+                        fundamentals_snapshot=(fundamentals_by_symbol.get(s.symbol) if show_fund_line else None),
+                        include_fundamentals_line=show_fund_line,
+                    )
+                )
         else:
             blocks.append("\n".join([sec_2a_head, "<i>(None)</i>", _REPORT_DIVIDER]))
     else:
         blocks.append(sec_2a_head)
         for s in fresh_setups:
-            blocks.append(_render_fresh_entry_card(s, curr_sym))
+            blocks.append(
+                _render_fresh_entry_card(
+                    s,
+                    curr_sym,
+                    fundamentals_snapshot=(fundamentals_by_symbol.get(s.symbol) if show_fund_line else None),
+                    include_fundamentals_line=show_fund_line,
+                )
+            )
 
     # 2. Section 2B — Trades in Progress
     sec_2b_head = _render_section_heading(
@@ -698,7 +737,15 @@ def format_scan_report_html(
     if fresh_setups and fresh_rejected_setups:
         blocks.append("⚠️ <b>Fresh but rejected:</b>")
         for s, r_reason in fresh_rejected_setups:
-            blocks.append(_render_rejected_fresh_card(s, r_reason, curr_sym))
+            blocks.append(
+                _render_rejected_fresh_card(
+                    s,
+                    r_reason,
+                    curr_sym,
+                    fundamentals_snapshot=(fundamentals_by_symbol.get(s.symbol) if show_fund_line else None),
+                    include_fundamentals_line=show_fund_line,
+                )
+            )
 
     # 3. Section 2C — Exits & Management Events
     if exit_events:
@@ -713,7 +760,13 @@ def format_scan_report_html(
 
 
 
-def format_instant_alert_html(setup: Setup, timeframe: str = "1H", allocation: Optional[Any] = None) -> str:
+def format_instant_alert_html(
+    setup: Setup,
+    timeframe: str = "1H",
+    allocation: Optional[Any] = None,
+    fundamentals_snapshot: Optional[Dict[str, Any]] = None,
+    include_fundamentals_line: bool = False,
+) -> str:
     """
     High-priority instant push alert sent within 60s of candle close.
     Designed with a mobile-first card layout and clean HTML badges.
@@ -763,6 +816,10 @@ def format_instant_alert_html(setup: Setup, timeframe: str = "1H", allocation: O
 
     if context_bullets:
         lines.append("• <b>Context:</b> " + " | ".join(context_bullets))
+    if include_fundamentals_line:
+        from .fundamentals_lite import format_fundamentals_telegram_line
+
+        lines.append(f"• <i>{html.escape(format_fundamentals_telegram_line(fundamentals_snapshot))}</i>")
 
     if getattr(setup, "is_next_session_candidate", False):
         lines.append("• <b>Status:</b> 🌅 <b>[NEXT-SESSION CANDIDATE — MANUAL REVIEW]</b>")
